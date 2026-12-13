@@ -376,6 +376,30 @@ fn script_list_imgs(s: &Selectors) -> String {
     )
 }
 
+/// 在**页面里**把一张图取回来（带 cookie / Referer / UA），返回 `ok:<base64>` 或 `err:<原因>`。
+///
+/// 为什么要走页面：豆包的结果图挂在带签名的 CDN 上（`rc_gen_image/<id>?...x-signature...`），
+/// 直接用 ureq 下偶尔会拿到 403 或一张 HTML 错误页 —— 以前这种会被当成图片存进画布，
+/// 看起来就是「读到的图是坏的」。页面里 fetch 天然带齐请求头，稳得多。
+fn script_fetch_image(url: &str) -> String {
+    let u = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"(async function () {{
+  try {{
+    const r = await fetch({u}, {{ credentials: 'include' }});
+    if (!r.ok) return 'err:http ' + r.status;
+    const buf = new Uint8Array(await r.arrayBuffer());
+    let s = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < buf.length; i += chunk) {{
+      s += String.fromCharCode.apply(null, buf.subarray(i, i + chunk));
+    }}
+    return 'ok:' + btoa(s);
+  }} catch (e) {{ return 'err:' + String(e); }}
+}})()"#
+    )
+}
+
 // --- 端口 / 启动客户端 ------------------------------------------------------
 
 fn port_open(port: u16) -> bool {
@@ -479,7 +503,7 @@ fn count_blobs(cdp: &mut Cdp) -> usize {
 /// 页面重新加载后同一张图的 URL 会变，直接拿整串 URL 做差集会把**旧图当成新图**
 /// 下载下来（实测踩过：提示词没发出去，却"成功"拿到一张几十分钟前的马克杯）。
 /// 只比 `id` 这一段，签名怎么变都还是同一张。
-fn gen_image_id(url: &str) -> String {
+pub fn gen_image_id(url: &str) -> String {
     match url.split("/rc_gen_image/").nth(1) {
         Some(rest) => rest
             .split(['~', '?'])
@@ -518,6 +542,74 @@ fn wait_editor_ready(cdp: &mut Cdp, s: &Selectors, timeout: Duration) -> bool {
 }
 
 /// 发一次提示词，等出图，下载下来。
+/// 认一张图：优先用 image 解码确认；解不开的再看文件头。
+///
+/// 为什么要两步：image crate 只开了 jpeg/png/webp，豆包偶尔给 gif/avif；
+/// 只看解码结果会把这些好图当错误页扔掉，只看文件头又会放过半截文件。
+pub fn looks_like_image(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 {
+        return false;
+    }
+    if image::load_from_memory(bytes).is_ok() {
+        return true;
+    }
+    (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+        || &bytes[0..8] == b"\x89PNG\r\n\x1a\n"
+        || (&bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || &bytes[0..6] == b"GIF87a"
+        || &bytes[0..6] == b"GIF89a"
+        || &bytes[4..12] == b"ftypavif"
+}
+
+/// 下载一张结果图：先直连（快），失败或下回来的不是图，再回页面里 fetch 兜底。
+///
+/// 最后一定确认一次是图 —— 把 HTML 错误页 / 半截文件当图片存进画布，
+/// 用户看到的就是「读到的图是坏的」。
+fn fetch_image_bytes(cdp: &mut Cdp, agent: &ureq::Agent, url: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+
+    match agent.get(url).call() {
+        Ok(resp) => {
+            let mut bytes = Vec::new();
+            if resp.into_reader().read_to_end(&mut bytes).is_ok() && looks_like_image(&bytes) {
+                return Some(bytes);
+            }
+            eprintln!(
+                "[doubao-app] 直连下回来的不是图（{} 字节），改从页面里取: {}",
+                bytes.len(),
+                clip_url(url)
+            );
+        }
+        Err(err) => eprintln!("[doubao-app] 直连失败（{err}），改从页面里取: {}", clip_url(url)),
+    }
+    let script = script_fetch_image(url);
+    if let Ok(value) = cdp.eval(&script) {
+        if let Some(text) = value.as_str() {
+            if let Some(payload) = text.strip_prefix("ok:") {
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(payload) {
+                    if looks_like_image(&bytes) {
+                        return Some(bytes);
+                    }
+                    eprintln!("[doubao-app] 页面取回来的也不是图，跳过: {}", clip_url(url));
+                }
+            } else {
+                eprintln!("[doubao-app] 页面里取图也不行: {}", clip_url(text));
+            }
+        }
+    }
+    None
+}
+
+/// 日志里别打整串签名 URL（又长又没用）。
+fn clip_url(text: &str) -> String {
+    let flat = text.replace('\n', " ");
+    if flat.chars().count() <= 96 {
+        flat
+    } else {
+        flat.chars().take(96).collect::<String>() + "…"
+    }
+}
+
 fn generate_once(
     cdp: &mut Cdp,
     config: &DoubaoAppConfig,
@@ -682,8 +774,12 @@ fn generate_once(
     // 只抓到 1 张。所以这里改成：
     //   ① 只按 URL 特征认图（不看加载状态，未加载的 img 也有 src）
     //   ② 连续 3 轮（9 秒）数量不再增长才认为出完了
+    //
+    // P021：按**稳定 id 累积**、同一张只留**最新那条 URL**。豆包重渲染时会换签名参数，
+    // 早先是整批覆盖，一旦某张的 URL 被替换，后面拿旧 URL 去下就是 403/404 ——
+    // 表现出来正是「有时读取错误」。累积还能防止「数量短暂回落」把已经认出的图丢掉。
     let deadline = Instant::now() + config.timeout;
-    let mut collected: Vec<String> = Vec::new();
+    let mut collected: Vec<(String, String)> = Vec::new();
     let mut stable_rounds = 0u32;
     loop {
         if Instant::now() > deadline {
@@ -705,13 +801,25 @@ fn generate_once(
             .as_str()
             .and_then(|t| serde_json::from_str(t).ok())
             .unwrap_or_default();
-        let fresh: Vec<String> = imgs
-            .iter()
-            .filter_map(|i| i.get("src").and_then(|v| v.as_str()).map(str::to_string))
-            .filter(|u| !before_ids.contains(&gen_image_id(u)))
-            .collect();
-        if fresh.len() > collected.len() {
-            collected = fresh;
+        let mut grew = false;
+        for img in &imgs {
+            let Some(url) = img.get("src").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let id = gen_image_id(url);
+            if before_ids.contains(&id) {
+                continue;
+            }
+            match collected.iter_mut().find(|(key, _)| *key == id) {
+                // 同一个 id、新的签名 URL：换掉，免得拿过期链接去下
+                Some(slot) => slot.1 = url.to_string(),
+                None => {
+                    collected.push((id, url.to_string()));
+                    grew = true;
+                }
+            }
+        }
+        if grew {
             stable_rounds = 0;
         } else if !collected.is_empty() {
             stable_rounds += 1;
@@ -720,32 +828,31 @@ fn generate_once(
             }
         }
     }
-    let found = collected;
+    let found: Vec<String> = collected.into_iter().map(|(_, url)| url).collect();
 
+    // 下载：先直连，失败或不是图就回页面里取（见 fetch_image_bytes）。
+    // 单张失败只跳过，不让整次生成白跑。
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(120))
         .build();
+    let total = found.len();
     let mut out = Vec::new();
     for url in &found {
-        let response = agent
-            .get(url)
-            .call()
-            .map_err(|e| format!("下载豆包结果图失败: {e}"))?;
-        let mut bytes = Vec::new();
-        response
-            .into_reader()
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("读豆包结果图失败: {e}"))?;
-        if bytes.is_empty() {
-            continue;
+        match fetch_image_bytes(cdp, &agent, url) {
+            Some(bytes) => out.push(DoubaoAppImage {
+                mime: media::sniff_image_mime(&bytes).to_string(),
+                bytes,
+            }),
+            None => eprintln!("[doubao-app] 这张没下下来，跳过: {}", clip_url(url)),
         }
-        out.push(DoubaoAppImage {
-            mime: media::sniff_image_mime(&bytes).to_string(),
-            bytes,
-        });
     }
     if out.is_empty() {
-        return Err("豆包出了图，但一张都没下载下来".into());
+        return Err(format!(
+            "豆包出了 {total} 张图，但一张都没下载成功（链接可能已过期，再点一次生成试试）"
+        ));
+    }
+    if out.len() < total {
+        eprintln!("[doubao-app] 只拿到 {}/{total} 张，其余跳过", out.len());
     }
     Ok(out)
 }

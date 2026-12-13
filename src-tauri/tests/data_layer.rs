@@ -2244,3 +2244,29 @@ fn result_lands_right_of_task_card_not_on_it() {
     assert_eq!(y, 200.0, "纵向对齐任务卡");
 }
 
+// --- P021：豆包客户端取图 ---------------------------------------------------
+
+/// 结果图判新旧只看稳定 id：签名参数每次重渲染都会变，整串比对会把旧图当新图。
+#[test]
+fn doubao_gen_image_id_ignores_signature() {
+    let a = "https://x/rc_gen_image/abc123~tplv-a.webp?x-signature=AAA&x-expires=1";
+    let b = "https://x/rc_gen_image/abc123~tplv-a.webp?x-signature=BBB&x-expires=2";
+    assert_eq!(
+        ranmiki_canvas_lib::doubao_app::gen_image_id(a),
+        ranmiki_canvas_lib::doubao_app::gen_image_id(b),
+        "签名变了还是同一张图"
+    );
+    assert_eq!(ranmiki_canvas_lib::doubao_app::gen_image_id(a), "abc123");
+}
+
+/// 下载回来的东西要先确认是图：HTML 错误页 / 空内容不能被当成作品存进画布。
+#[test]
+fn doubao_downloaded_bytes_must_be_an_image() {
+    assert!(!ranmiki_canvas_lib::doubao_app::looks_like_image(
+        b"<html><body>403 Forbidden</body></html>"
+    ));
+    assert!(!ranmiki_canvas_lib::doubao_app::looks_like_image(b""));
+    let png = sample_png_pixels(8, 8);
+    assert!(ranmiki_canvas_lib::doubao_app::looks_like_image(&png));
+}
+

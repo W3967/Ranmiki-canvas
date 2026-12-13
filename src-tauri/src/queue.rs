@@ -326,8 +326,20 @@ fn land_result_node(
     let node_id = new_id();
     let ext = media::guess_ext(Some(mime), Some("result.png"));
     let original_key = media::save_original(&db.data_dir, &task.board_id, &node_id, &ext, bytes)?;
-    let thumb = media::make_thumbnail(bytes, media::THUMB_MAX_DIM)?;
-    let thumb_key = media::save_thumbnail(&db.data_dir, &task.board_id, &node_id, &thumb)?;
+    // P021：缩略图生成失败**不该让整张图丢掉** —— 豆包偶尔给 image crate 不认的格式
+    // （gif/avif），以前这里 `?` 一失败，整次生成都算失败。现在退回「用原图显示」。
+    let thumb_key = match media::make_thumbnail(bytes, media::THUMB_MAX_DIM) {
+        Ok(thumb) => Some(media::save_thumbnail(
+            &db.data_dir,
+            &task.board_id,
+            &node_id,
+            &thumb,
+        )?),
+        Err(err) => {
+            eprintln!("[queue] 缩略图没生成，节点直接用原图: {err}");
+            None
+        }
+    };
 
     // 尺寸：按真实比例，最大边 420（与上传图片节点规则一致）
     let (natural_w, natural_h) = image_size(bytes);
@@ -353,7 +365,7 @@ fn land_result_node(
         z: max_z + 1 + index as i64,
         preset_key: None,
         image_blob_key: Some(original_key),
-        thumb_blob_key: Some(thumb_key),
+        thumb_blob_key: thumb_key,
         orig_filename: Some(format!("{node_id}.{ext}")),
         mime: Some(mime.to_string()),
         natural_w: Some(natural_w),

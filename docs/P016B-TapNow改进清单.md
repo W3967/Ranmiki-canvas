@@ -503,8 +503,24 @@ cargo test --test data_layer      # 27 passed
 
 **验证**：`npm run typecheck` ✅、`npm run build` ✅、`cargo test --test data_layer` **32 passed**。
 
-### 定稿：明确不做的
+### P021 · 豆包客户端取图稳一点（2026-12-13，帝君反馈）
 
+**现象**：豆包客户端通道生成的图，偶尔「读取错误」。
+
+**三处改动**（`doubao_app.rs` + `queue.rs`）
+1. **结果 URL 按稳定 id 累积、只留最新签名**。以前每轮是整批覆盖，豆包重渲染会换签名参数，
+   某张一旦被替换，后面拿旧 URL 去下就是 403/404 —— 正是「有时读取错误」。
+2. **下载失败 / 下回来的不是图 → 回页面里 fetch 兜底**（`script_fetch_image`）：带 cookie、Referer、UA，
+   签名 URL 不会被 CDN 当外链拒掉。取回来的字节先过 `looks_like_image`（image 解码 + 文件头双判），
+   HTML 错误页 / 半截文件不再被当成作品存进画布。单张失败只跳过，不让整次生成白跑。
+3. **缩略图生成失败不再让整张图作废**（`queue.rs`）：豆包偶尔给 gif/avif，`image` crate 解不开，
+   以前这里 `?` 一失败整次任务就失败；现在退回「节点直接用原图显示」。
+
+新测试：`doubao_gen_image_id_ignores_signature`、`doubao_downloaded_bytes_must_be_an_image`。
+
+**验证**：`cargo check` ✅、`cargo test --test data_layer` **34 passed**。
+
+### 定稿：明确不做的
 - P1-5 的「思考时间」「联网 / 图片搜索开关」——两条生图通道都没有这两个参数，加了是假控件。
 - P1-7 的「预估点数」——没有额度余额 / 单价接口，只保留「免费 / 按张 / 吃额度」的口径。
 - P2-2 的「裁剪」「分支」——裁剪要独立图片编辑器 + 新的媒体落盘路径；分支已被「引用生成下游」覆盖。
