@@ -139,6 +139,23 @@ CREATE TABLE assets (
 );
 CREATE INDEX idx_assets_created ON assets(created_at);
 "#,
+    // ---- v4：组模板（P016B P1-8）----
+    //
+    // 模板是跨画布复用的「工作流骨架」：组内节点的种类/提示词/参数/相对位置 + 组内连线。
+    // 不存图片字节（模板要的是链路不是某一张图），应用时图片节点建成空壳等用户填。
+    // preview_key 指向 media/_templates/thumb/ 下的预览图，不进画布的媒体回收。
+    r#"
+CREATE TABLE templates (
+  id          TEXT PRIMARY KEY,
+  title       TEXT NOT NULL,
+  tags        TEXT NOT NULL DEFAULT '[]',
+  note        TEXT NOT NULL DEFAULT '',
+  preview_key TEXT,
+  payload     TEXT NOT NULL,
+  created_at  INTEGER NOT NULL
+);
+CREATE INDEX idx_templates_created ON templates(created_at);
+"#,
 ];
 
 /// 连接包在 Arc 里，命令可以把它交给工作线程，不必占着主线程。

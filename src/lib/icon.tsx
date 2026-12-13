@@ -70,6 +70,8 @@ const ICON_PATHS: Record<string, string[]> = {
     "M12 3l1.6 4.4L18 9l-4.4 1.6L12 15l-1.6-4.4L6 9l4.4-1.6z",
     "M18 15l.8 2.2L21 18l-2.2.8L18 21l-.8-2.2L15 18l2.2-.8z",
   ],
+  // P016B P1-8：把分组存成模板
+  bookmark: ["M6 3h12v18l-6-4-6 4z"],
 };
 
 export function Icon({ name, size = 18 }: { name: string; size?: number }) {

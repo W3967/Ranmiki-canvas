@@ -36,6 +36,7 @@ import {
   type Asset,
   type BoardMeta,
   type Snapshot,
+  type Template,
 } from "./api";
 import { PRESET_ASSETS } from "./presets";
 import { SettingsPanel } from "./SettingsPanel";
@@ -1331,6 +1332,13 @@ export function App() {
     | { mode: "rename"; groupId: string; title: string }
     | null
   >(null);
+  // P016B P1-8：把分组存成模板的对话框（名称 / 标签 / 备注）
+  const [templateDialog, setTemplateDialog] = useState<{
+    groupId: string;
+    title: string;
+    tags: string;
+    note: string;
+  } | null>(null);
   const [notice, setNotice] = useState<{ text: string; tone: "info" | "error" } | null>(null);
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
   const [uploading, setUploading] = useState(0);
@@ -4094,6 +4102,69 @@ export function App() {
     );
   };
 
+  // P016B P1-8：把分组存成模板 —— 前端只传组 id，节点/连线/预览都由后端收集。
+  const saveGroupAsTemplate = async () => {
+    if (!templateDialog) return;
+    const boardId = boardIdRef.current;
+    const title = templateDialog.title.trim();
+    if (!boardId) return;
+    if (!title) {
+      showNotice("先给模板起个名字", "error");
+      return;
+    }
+    // 标签：逗号/顿号/空格分隔，最多 5 个（清单里的上限）
+    const tags = templateDialog.tags
+      .split(/[,，、\s]+/)
+      .map((tag) => tag.trim())
+      .filter(Boolean)
+      .slice(0, 5);
+    try {
+      await api.createTemplate({
+        boardId,
+        groupId: templateDialog.groupId,
+        title,
+        tags,
+        note: templateDialog.note.trim(),
+      });
+      void queryClient.invalidateQueries({ queryKey: ["templates"] });
+      setTemplateDialog(null);
+      showNotice("已存成模板,侧边栏「模板」里能用");
+    } catch (error) {
+      showNotice(
+        `存模板失败:${error instanceof Error ? error.message : String(error)}`,
+        "error",
+      );
+    }
+  };
+
+  // P016B P1-8：模板铺到当前画布 —— 左上角落点按视口中心反推，铺完选中第一个新节点。
+  const applyTemplateToBoard = async (template: Template) => {
+    const boardId = boardIdRef.current;
+    if (!boardId) return;
+    const payload = (template.payload ?? {}) as { width?: unknown; height?: unknown };
+    const width = typeof payload.width === "number" ? payload.width : 320;
+    const height = typeof payload.height === "number" ? payload.height : 240;
+    const center = viewportCenterWorld();
+    try {
+      pushHistory();
+      const { ids } = await api.applyTemplate({
+        boardId,
+        templateId: template.id,
+        x: Math.round(center.x - width / 2),
+        y: Math.round(center.y - height / 2),
+      });
+      await invalidateBoard(boardId);
+      setSelectedIds(ids.slice(0, 1));
+      setSelectedEdgeId(null);
+      showNotice(`已铺开模板「${template.title}」,图片位是空的,拖图进去就能跑`);
+    } catch (error) {
+      showNotice(
+        `放模板失败:${error instanceof Error ? error.message : String(error)}`,
+        "error",
+      );
+    }
+  };
+
   const flushGestureToCurrentBoard = () => {
     const gesture = gestureRef.current;
     if (!gesture) return;
@@ -4338,6 +4409,7 @@ export function App() {
           onToggleChat={() => setChatOpen((v) => !v)}
           onArrange={arrangeBoard}
           onOpenSettings={() => setSettingsOpen(true)}
+          onApplyTemplate={applyTemplateToBoard}
           onNotice={showNotice}
         />
 
@@ -4606,6 +4678,23 @@ export function App() {
                         onClick={() => runGroupTasks(group)}
                       >
                         <Icon name="play" size={13} />
+                      </button>
+                      {/* P016B P1-8：存成模板（侧边栏「模板」里能复用） */}
+                      <button
+                        type="button"
+                        aria-label={`把分组「${group.title}」存成模板`}
+                        title="存成模板:节点结构 + 提示词 + 连线"
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[var(--dim)] hover:bg-white/10 hover:text-[var(--text)]"
+                        onClick={() =>
+                          setTemplateDialog({
+                            groupId: group.id,
+                            title: group.title,
+                            tags: "",
+                            note: "",
+                          })
+                        }
+                      >
+                        <Icon name="bookmark" size={13} />
                       </button>
                       <button
                         type="button"
@@ -6229,6 +6318,85 @@ export function App() {
         />
       )}
 
+      {/* P016B P1-8：存成模板（名称 / 标签 / 备注） */}
+      {templateDialog && (
+        <div
+          data-canvas-ui
+          className="absolute inset-0 z-50 flex items-center justify-center bg-[rgba(6,12,29,0.55)] px-6"
+          onClick={() => setTemplateDialog(null)}
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-2xl"
+            onClick={(event) => event.stopPropagation()}
+            role="dialog"
+            aria-label="存成模板"
+          >
+            <p className="text-[15px] font-medium">存成模板</p>
+            <p className="mt-1 text-[12px] leading-relaxed text-[var(--dim)]">
+              会带上组里的节点、提示词和连线；图片本身不跟着走，铺开时是空位等你填。
+            </p>
+            <label className="mt-3 block text-[12px] text-[var(--dim)]">
+              名称
+              <input
+                autoFocus
+                value={templateDialog.title}
+                onChange={(event) =>
+                  setTemplateDialog({ ...templateDialog, title: event.target.value })
+                }
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    void saveGroupAsTemplate();
+                  }
+                  if (event.key === "Escape") setTemplateDialog(null);
+                }}
+                placeholder="比如「换装链路」"
+                className="mt-1 w-full rounded-xl border border-[var(--border)] bg-[rgba(6,12,29,0.6)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+              />
+            </label>
+            <label className="mt-2.5 block text-[12px] text-[var(--dim)]">
+              标签（逗号分隔，最多 5 个）
+              <input
+                value={templateDialog.tags}
+                onChange={(event) =>
+                  setTemplateDialog({ ...templateDialog, tags: event.target.value })
+                }
+                placeholder="角色、换装"
+                className="mt-1 w-full rounded-xl border border-[var(--border)] bg-[rgba(6,12,29,0.6)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+              />
+            </label>
+            <label className="mt-2.5 block text-[12px] text-[var(--dim)]">
+              备注
+              <input
+                value={templateDialog.note}
+                onChange={(event) =>
+                  setTemplateDialog({ ...templateDialog, note: event.target.value })
+                }
+                placeholder="怎么用这一套（可留空）"
+                className="mt-1 w-full rounded-xl border border-[var(--border)] bg-[rgba(6,12,29,0.6)] px-3 py-2 text-sm text-[var(--text)] outline-none focus:border-[var(--accent)]"
+              />
+            </label>
+            <div className="mt-4 flex gap-2">
+              <button
+                type="button"
+                className="flex-1 rounded-full border border-[var(--border)] px-4 py-2 text-sm"
+                onClick={() => setTemplateDialog(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="flex-1 rounded-full px-4 py-2 text-sm font-medium"
+                style={{ background: "var(--accent)", color: "var(--on-accent)" }}
+                onClick={() => void saveGroupAsTemplate()}
+              >
+                保存模板
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* help / shortcuts */}
       {helpOpen && (
         <div
@@ -6263,6 +6431,7 @@ export function App() {
               <li><b className="text-[var(--text)]">从一个节点继续</b>:选中节点后点它右侧的 + 按钮选类型;或直接把右侧金色圆点拖到空白处松手 —— 菜单出现在松手的位置,选完新节点就落在那儿并自动连线;拖到别的节点上松手则是直接连线。单击节点时它下方还会浮出一条写词条,预填这张图当时的提示词,改一句就能重画。</li>
               <li><b className="text-[var(--text)]">多选</b>:选择工具下在空白处拖出选框,或 Shift 点选;选区上方工具栏可分组、堆叠、复制、批量下载原图、删除。手机上切到选择工具框选,长按代替右键。</li>
               <li><b className="text-[var(--text)]">分组与堆叠</b>:分组框拖标题栏整组移动,双击标题改名,框上按钮解散;堆叠把多张收成一叠,点角标展开画廊,可取消堆叠重新铺开。</li>
+              <li><b className="text-[var(--text)]">整组执行与模板</b>:组标题栏的 ▶ 会把组里跑完的任务按原提示词、原参考图重新排队(正在跑的跳过);书签图标把整个组存成模板(节点、提示词、连线都带上,图片不带),侧边栏「模板」里点「放到画布」铺到视口中心,空位拖图进去就能接着跑。</li>
               <li><b className="text-[var(--text)]">节点操作</b>:悬停或选中节点有快捷工具栏(下载原图、全屏、复制、删除);右键/长按菜单还能标状态、锁定防误删、打颜色 Pin。拖节点右侧金色圆点到另一个节点手动连线。</li>
               <li><b className="text-[var(--text)]">移动与缩放</b>:滚轮缩放(以指针为中心),Shift+滚轮横向平移,Ctrl+滚轮或双指捏合也是缩放;抓手工具拖动画布,空格+拖动也可以。左下角小地图点按跳转、拖视口框移动;磁吸开关控制对齐辅助线与网格吸附。</li>
               <li><b className="text-[var(--text)]">文本 @ 引用</b>:双击文本节点编辑,正文里输入 @ 会弹出已连接的上游图片,选中插入 @文件名 引用标记,写清怎么用这张参考图。</li>

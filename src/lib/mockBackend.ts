@@ -384,6 +384,19 @@ export function createMockApi(): StarCanvasApi {
     async enhancePrompt(brief: string) {
       return brief;
     },
+    // P016B P1-8：模板要后端建表 + 存媒体，mock 环境给空列表，别假装能用
+    async listTemplates() {
+      return [];
+    },
+    async createTemplate() {
+      throw new Error("这个环境没有模板库（需要桌面端）");
+    },
+    async deleteTemplate() {
+      return { ok: true as const };
+    },
+    async applyTemplate() {
+      throw new Error("这个环境没有模板库（需要桌面端）");
+    },
     async listBoards() {
       return [];
     },

@@ -7,8 +7,9 @@
 // 顶部栏（header）在 P012a 被删掉，元素按技术卡 3.3 的搬迁表搬到这里：
 // 画布名 / 统计 / 画布列表 / 新建 / 对话 / 整理画布 / 撤销重做 / 设置。
 import { useState } from "react";
-import type { BoardMeta } from "./api";
+import type { BoardMeta, Template } from "./api";
 import { AssetLibrary } from "./AssetLibrary";
+import { TemplateLibrary } from "./TemplateLibrary";
 import { Icon } from "./lib/icon";
 
 export interface SidebarStats {
@@ -40,6 +41,8 @@ export interface SidebarProps {
   onToggleChat: () => void;
   onArrange: () => void;
   onOpenSettings: () => void;
+  /** P016B P1-8：把模板铺到当前画布（落点由 App 决定） */
+  onApplyTemplate: (template: Template) => void;
   /** 提示条（资产库导入/删除的结果要让用户看见） */
   onNotice: (text: string, tone?: "info" | "error") => void;
 }
@@ -75,10 +78,12 @@ export function Sidebar({
   onToggleChat,
   onArrange,
   onOpenSettings,
+  onApplyTemplate,
   onNotice,
 }: SidebarProps) {
   // P012b：侧边栏有两个视图 —— 画布视图和资产库视图。
-  const [view, setView] = useState<"board" | "assets">("board");
+  // P016B P1-8：多了模板视图。
+  const [view, setView] = useState<"board" | "assets" | "templates">("board");
   const statsText = stats.boardReady
     ? `${stats.nodes} 节点 · ${stats.edges} 连线${
         stats.groups > 0 ? ` · ${stats.groups} 分组` : ""
@@ -98,6 +103,12 @@ export function Sidebar({
       <div className="flex h-full w-[240px] shrink-0 flex-col gap-1 p-2">
         {view === "assets" ? (
           <AssetLibrary onBack={() => setView("board")} onNotice={onNotice} />
+        ) : view === "templates" ? (
+          <TemplateLibrary
+            onBack={() => setView("board")}
+            onApply={onApplyTemplate}
+            onNotice={onNotice}
+          />
         ) : (
           <>
         {/* 顶部：星标 + 产品名 + 收起 */}
@@ -208,6 +219,16 @@ export function Sidebar({
           >
             <Icon name="image" size={16} />
             <span className="min-w-0 flex-1 truncate">资产</span>
+          </button>
+          {/* P016B P1-8：模板库 —— 存下来的分组工作流 */}
+          <button
+            type="button"
+            className={navClass(false)}
+            title="模板：从分组存下来的生成链路，放到画布即用"
+            onClick={() => setView("templates")}
+          >
+            <Icon name="bookmark" size={16} />
+            <span className="min-w-0 flex-1 truncate">模板</span>
           </button>
           <button
             type="button"

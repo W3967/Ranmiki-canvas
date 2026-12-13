@@ -407,6 +407,26 @@ export interface StarCanvasApi {
     h: number;
     connectFromIds: string[];
   }): Promise<{ id: string }>;
+
+  // --- P016B P1-8：组模板 ---------------------------------------------------
+  /** 模板列表：跨画布复用的工作流骨架。 */
+  listTemplates(args: Record<string, never>): Promise<Template[]>;
+  /** 把一个分组存成模板（节点/连线/相对位置 + 自动取的预览图）。 */
+  createTemplate(args: {
+    boardId: string;
+    groupId: string;
+    title: string;
+    tags: string[];
+    note: string;
+  }): Promise<Template>;
+  deleteTemplate(args: { templateId: string }): Promise<{ ok: true }>;
+  /** 把模板铺到画布：x/y 是模板左上角的世界坐标，返回新节点 id。 */
+  applyTemplate(args: {
+    boardId: string;
+    templateId: string;
+    x: number;
+    y: number;
+  }): Promise<{ ids: string[] }>;
 }
 
 /**
@@ -521,6 +541,11 @@ function decorateAsset(raw: Asset, dir: string): Asset {
     thumbUrl: blobUrl(dir, raw.thumbKey),
     originalUrl: blobUrl(dir, raw.blobKey),
   };
+}
+
+/** P016B P1-8：模板只存预览图的 blob_key，URL 同样在这里补。 */
+function decorateTemplate(raw: Template, dir: string): Template {
+  return { ...raw, previewUrl: blobUrl(dir, raw.previewKey) };
 }
 
 function createTauriApi(): StarCanvasApi {
@@ -851,6 +876,41 @@ function createTauriApi(): StarCanvasApi {
       });
       return { id };
     },
+
+    // --- P016B P1-8：组模板 -------------------------------------------------
+
+    async listTemplates() {
+      const dir = await dataDir();
+      const rows = await invoke<Template[]>("list_templates");
+      return rows.map((template) => decorateTemplate(template, dir));
+    },
+
+    async createTemplate(args) {
+      const dir = await dataDir();
+      const template = await invoke<Template>("create_template", {
+        boardId: args.boardId,
+        groupId: args.groupId,
+        title: args.title,
+        tags: args.tags,
+        note: args.note,
+      });
+      return decorateTemplate(template, dir);
+    },
+
+    async deleteTemplate(args) {
+      await invoke("delete_template", { templateId: args.templateId });
+      return { ok: true as const };
+    },
+
+    async applyTemplate(args) {
+      const ids = await invoke<string[]>("apply_template", {
+        boardId: args.boardId,
+        templateId: args.templateId,
+        x: args.x,
+        y: args.y,
+      });
+      return { ids };
+    },
   };
 }
 
@@ -870,6 +930,23 @@ export interface Asset {
   /** 运行时由 decorateAsset 补上，不入库 */
   thumbUrl?: string | null;
   originalUrl?: string | null;
+}
+
+/** P016B P1-8：组模板 —— 存的是工作流骨架（节点/连线/相对位置），不存图片字节。 */
+export interface Template {
+  id: string;
+  title: string;
+  tags: string[];
+  note: string;
+  /** 预览图相对路径（media/ 下）；存模板时组里没图就是 null */
+  previewKey: string | null;
+  /** 结构快照，前端只读不解释（由 Rust 侧 templates.rs 生成和使用） */
+  payload: unknown;
+  createdAt: number;
+  /** 模板里有多少个节点 */
+  nodeCount: number;
+  /** 运行时由 decorateTemplate 补上，不入库 */
+  previewUrl?: string | null;
 }
 
 /** P008：设置在 settings.json 里，密钥不在这里。 */

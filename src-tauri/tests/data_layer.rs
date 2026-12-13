@@ -63,8 +63,8 @@ fn migration_creates_six_tables_with_expected_columns() {
 
     assert_eq!(
         database.schema_version().unwrap(),
-        3,
-        "应迁移到 v3（P012b 加了资产库 assets 表）"
+        4,
+        "应迁移到 v4（P016B P1-8 加了组模板 templates 表）"
     );
 
     let conn = database.lock();
@@ -76,6 +76,7 @@ fn migration_creates_six_tables_with_expected_columns() {
         ("tasks", 18),
         ("messages", 8),
         ("assets", 9),
+        ("templates", 7),
     ];
     for (table, want_cols) in expected {
         let cols: i64 = conn
@@ -189,7 +190,7 @@ fn reopen_after_restart_keeps_data() {
     let database = Db::open(&dir).unwrap();
     // 注意顺序：schema_version() 内部会 lock()，必须先查完再拿 conn，
     // 否则同一线程对 std::sync::Mutex 重入 lock = 死锁（P002 第一次跑就挂在这）。
-    assert_eq!(database.schema_version().unwrap(), 3);
+    assert_eq!(database.schema_version().unwrap(), 4);
     let conn = database.lock();
     let data = db::get_board_data(&conn, "board-r").unwrap();
     assert_eq!(data.board.title, "重启测试");
@@ -1984,3 +1985,107 @@ fn dragged_task_lands_centered_on_release_point() {
         .expect("上游到任务节点要有连线");
     assert_eq!(edge.label, "生成自", "从卡片拖出来的下游连线标签");
 }
+
+// --- P016B P1-8：组模板 -----------------------------------------------------
+
+/// 存模板 → 换块板铺出来：节点、连线、分组都重建，图片不跟着复制（空壳等用户填）。
+#[test]
+fn template_saves_group_skeleton_and_applies_to_board() {
+    let dir = tmp_dir("template");
+    let database = Db::open(&dir).unwrap();
+    let board_id = "board-tpl";
+    let group_id = "grp-1";
+    {
+        let conn = database.lock();
+        db::create_board(&conn, board_id, "模板板", 1).unwrap();
+        let mut a = sample_node(board_id, "img-a", "参考图A");
+        a.group_id = Some(group_id.into());
+        let mut b = sample_node(board_id, "img-b", "参考图B");
+        b.group_id = Some(group_id.into());
+        b.x = 300.0;
+        db::upsert_node(&conn, &a).unwrap();
+        db::upsert_node(&conn, &b).unwrap();
+        db::create_edge(&conn, board_id, "img-a", "img-b", "参考").unwrap();
+        let group = CanvasGroup {
+            id: group_id.into(),
+            board_id: board_id.into(),
+            title: "换装链路".into(),
+            color: "#9b8cf2".into(),
+            x: 0.0,
+            y: 0.0,
+            w: 600.0,
+            h: 400.0,
+            items: vec!["img-a".into(), "img-b".into()],
+        };
+        db::upsert_group(&conn, &group).unwrap();
+    }
+
+    let template = ranmiki_canvas_lib::templates::create(
+        &database.lock(),
+        &dir,
+        board_id,
+        group_id,
+        "换装模板".into(),
+        vec!["角色".into(), "   ".into(), "换装".into()],
+        "先定脸再换衣服".into(),
+    )
+    .unwrap();
+    assert_eq!(template.title, "换装模板");
+    assert_eq!(
+        template.tags,
+        vec!["角色".to_string(), "换装".to_string()],
+        "空标签该被清掉"
+    );
+    assert_eq!(template.node_count, 2);
+    assert_eq!(template.payload["edges"][0]["label"], "参考", "组内连线要存进模板");
+    assert_eq!(
+        template.payload["nodes"][0]["x"].as_f64(),
+        Some(10.5),
+        "坐标该是相对组左上角的"
+    );
+
+    // 铺到同一块板的 (1000, 500)
+    let created = ranmiki_canvas_lib::templates::apply(
+        &database.lock(),
+        board_id,
+        &template.id,
+        1000.0,
+        500.0,
+    )
+    .unwrap();
+    assert_eq!(created.len(), 2);
+    {
+        let conn = database.lock();
+        let data = db::get_board_data(&conn, board_id).unwrap();
+        let added = data
+            .nodes
+            .iter()
+            .find(|n| n.id == created[0])
+            .expect("模板节点该建出来");
+        assert_eq!(
+            (added.x, added.y),
+            (1010.5, 520.25),
+            "相对坐标平移到落点"
+        );
+        assert!(added.group_id.is_some(), "铺出来还是一个组");
+        assert!(added.image_blob_key.is_none(), "模板不复制图片，图片节点是空壳");
+        assert!(
+            data.edges
+                .iter()
+                .any(|e| e.from_id == created[0] && e.to_id == created[1]),
+            "组内连线要重建"
+        );
+        assert!(
+            data.groups.iter().any(|g| g.id == added.group_id.clone().unwrap()),
+            "包住成员的分组框要建出来"
+        );
+    }
+
+    ranmiki_canvas_lib::templates::delete(&database.lock(), &dir, &template.id).unwrap();
+    assert!(
+        ranmiki_canvas_lib::templates::list_of(&database)
+            .unwrap()
+            .is_empty()
+    );
+}
+

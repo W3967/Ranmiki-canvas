@@ -18,6 +18,7 @@ pub mod preset;
 pub mod queue;
 pub mod secrets;
 pub mod settings;
+pub mod templates;
 
 use base64::Engine as _;
 use db::{
@@ -1107,6 +1108,52 @@ fn enhance_prompt(state: State<AppState>, brief: String) -> Result<String, Strin
     chat::enhance_prompt(&state.db, &brief)
 }
 
+// --- P016B P1-8：组模板 -----------------------------------------------------
+
+#[tauri::command]
+fn list_templates(state: State<AppState>) -> Result<Vec<templates::Template>, String> {
+    templates::list_of(&state.db)
+}
+
+#[tauri::command]
+fn create_template(
+    state: State<AppState>,
+    board_id: String,
+    group_id: String,
+    title: String,
+    tags: Vec<String>,
+    note: String,
+) -> Result<templates::Template, String> {
+    let conn = state.db.lock();
+    templates::create(
+        &conn,
+        &state.db.data_dir,
+        &board_id,
+        &group_id,
+        title,
+        tags,
+        note,
+    )
+}
+
+#[tauri::command]
+fn delete_template(state: State<AppState>, template_id: String) -> Result<(), String> {
+    let conn = state.db.lock();
+    templates::delete(&conn, &state.db.data_dir, &template_id)
+}
+
+#[tauri::command]
+fn apply_template(
+    state: State<AppState>,
+    board_id: String,
+    template_id: String,
+    x: f64,
+    y: f64,
+) -> Result<Vec<String>, String> {
+    let conn = state.db.lock();
+    templates::apply(&conn, &board_id, &template_id, x, y)
+}
+
 /// 生成 N 个测试节点，专门用于 P003 的 500 节点性能验收。
 #[tauri::command]
 fn bench_seed(state: State<AppState>, board_id: String, count: i64) -> Result<i64, String> {
@@ -1311,6 +1358,11 @@ pub fn run() {
             doubao_app_status,
             // P015-③：AI 帮写提示词
             enhance_prompt,
+            // P016B P1-8：组模板
+            list_templates,
+            create_template,
+            delete_template,
+            apply_template,
         ])
         .run(tauri::generate_context!())
         .expect("星空画布启动失败");
