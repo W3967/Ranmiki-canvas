@@ -456,3 +456,23 @@ cargo test --test data_layer      # 27 passed
 
 **验证**：`npm run typecheck` ✅、`npm run build` ✅、`cargo test --test data_layer` **31 passed**（新增
 `task_draft_takes_incoming_edges_as_reference_order`）。
+
+### P018 · 多选一次拖出多根线（P017 的前半段，2026-12-13）
+
+帝君指出 P017 只做了后半截：视频里那一下是 **选中 4 张 → 从一张的手柄拖出去 → 4 根虚线一起拉出来 →
+松手在空白 → 建一个节点，4 根线全连过去**。我原来只让「被拖的那一张」出线，多选后要连 4 次。
+
+**改法**（只动前端 `App.tsx`，后端 `create_task_draft` 本来就收 `connectFromIds: string[]`）
+- 连线手势改成带 `fromIds: string[]`：从**选中节点之一**的手柄按下时，
+  如果当前是多选（`selectedIds.length > 1` 且该节点在选中里），`fromIds = [...selectedIds]`，否则 `[fromId]`。
+- 拖拽时 `connectDrag.fromIds.map(...)` 画出**多根虚线**，一起汇到指针（和录屏一致）。
+- 松手在**已有节点**上：`fromIds` 里除了目标自己，全部连过去（多张→一个目标，一次到位）。
+- 松手在**空白**：菜单记下 `fromIds`，标题变成「引用这 N 张生成」；
+  选「图片生成」→ `create_task_draft(connectFromIds: 全部)`，一个空生成节点吃下全部参考；
+  选「文本节点 / 上传」也把全部上游一起连（`openTextEditor` / `openFilePicker` 本来就收数组）。
+- 点加号（不拖动）仍是单节点，不受影响。
+- 多选时手柄的 tooltip 改成「拖动 = 把选中的 N 张一起连出去」，不然没人猜得到。
+
+参考顺序 = `selectedIds` 的顺序（框选按节点顺序、Shift 点选按点的顺序），和「图1/图2」编号一致。
+
+**验证**：`npm run typecheck` ✅、`npm run build` ✅。

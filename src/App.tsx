@@ -266,6 +266,7 @@ const NodeActionsContext = createContext<NodeActions | null>(null);
 const NodeView = memo(function NodeView({
   node,
   selected,
+  selectedCount,
   connectTarget,
   inViewport,
   stackCount,
@@ -274,6 +275,8 @@ const NodeView = memo(function NodeView({
 }: {
   node: CanvasNode;
   selected: boolean;
+  /** P018：当前选中的节点数 —— 多选时手柄会「把所有选中节点一起连出去」 */
+  selectedCount: number;
   connectTarget: boolean;
   inViewport: boolean;
   stackCount: number;
@@ -723,8 +726,16 @@ const NodeView = memo(function NodeView({
         <div
           data-port-for={node.id}
           role="button"
-          aria-label={`从「${node.title}」拖出连线，或点一下引用它生成`}
-          title="拖动 = 连线；点一下 = 引用它生成"
+          aria-label={
+            selected && selectedCount > 1
+              ? `从「${node.title}」拖出连线，会带上选中的 ${selectedCount} 张一起连`
+              : `从「${node.title}」拖出连线，或点一下引用它生成`
+          }
+          title={
+            selected && selectedCount > 1
+              ? `拖动 = 把选中的 ${selectedCount} 张一起连出去；点一下 = 引用它生成`
+              : "拖动 = 连线；点一下 = 引用它生成"
+          }
           className="absolute top-1/2 z-10 flex -translate-y-1/2 items-center justify-center"
           style={{
             right: "calc(-1 * clamp(9px, calc(13px * var(--inv-scale, 1)), 30px))",
@@ -1213,7 +1224,7 @@ type Gesture =
   | { mode: "drag"; pointerId: number; nodeId: string; startSX: number; startSY: number; orig: Map<string, Geom>; bbox: Rect; moved: boolean; downTime: number; wasSelected: boolean }
   | { mode: "groupDrag"; pointerId: number; groupId: string; startSX: number; startSY: number; origGroup: Rect; orig: Map<string, Geom>; moved: boolean }
   | { mode: "resize"; pointerId: number; nodeId: string; corner: string; startWX: number; startWY: number; orig: Geom; isImage: boolean; moved: boolean }
-  | { mode: "connect"; pointerId: number; fromId: string; startX: number; startY: number; moved: boolean }
+  | { mode: "connect"; pointerId: number; fromId: string; fromIds: string[]; startX: number; startY: number; moved: boolean }
   | { mode: "pinch"; ids: [number, number]; startDist: number; worldMid: { x: number; y: number }; vpStart: Viewport };
 
 type EditorState =
@@ -1317,8 +1328,10 @@ export function App() {
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [overrides, setOverrides] = useState<Map<string, Geom>>(new Map());
   const [groupOverrides, setGroupOverrides] = useState<Map<string, Rect>>(new Map());
+  // P018：拖出来的可能不止一根线 —— 多选时每个选中的节点各拉一根，
+  // 松手在空白处就一次连到同一个新节点上（TapNow 的多图汇聚）。
   const [connectDrag, setConnectDrag] = useState<{
-    fromId: string;
+    fromIds: string[];
     wx: number;
     wy: number;
     hoverId: string | null;
@@ -1372,9 +1385,10 @@ export function App() {
   // P012c：卡片加号 → 「引用该节点生成」浮层（位置是画布容器内的屏幕坐标）
   const [quickGen, setQuickGen] = useState<{ nodeId: string; sx: number; sy: number } | null>(null);
   // P016B P0-3：从节点手柄拖到空白处松手 → 弹「在这里建下游节点」菜单。
+  // P018：多选时拖出来的是好几根线，fromIds 全记下来，一次连到同一个新节点上。
   // sx/sy 是屏幕坐标（菜单定位），wx/wy 是松手的世界坐标（新节点落位）。
   const [createMenu, setCreateMenu] = useState<{
-    fromId: string;
+    fromIds: string[];
     sx: number;
     sy: number;
     wx: number;
@@ -2667,31 +2681,40 @@ export function App() {
   // 两种入口共用：
   //   - 点加号：节点立在发起卡片右侧 +80
   //   - 拖到空白：节点以松手点为中心
+  // P018：fromIds 可能是好几张（多选一起拖出来的线），全部连到这一个新节点上。
   const createDraftDownstream = async (
-    fromId: string,
+    fromIds: string[],
     at: { x: number; y: number } | null,
   ) => {
     const boardId = boardIdRef.current;
-    const source = nodeById.get(fromId);
+    const sources = fromIds
+      .map((id) => nodeById.get(id))
+      .filter((node): node is CanvasNode => node !== undefined);
     setCreateMenu(null);
     setQuickGen(null);
-    if (!boardId || !source) return;
+    if (!boardId || sources.length === 0) return;
     const w = 240;
     const h = 180;
-    const x = at ? at.x - w / 2 : source.x + source.w + 80;
-    const y = at ? at.y - h / 2 : source.y;
+    // 点加号时立在「最右那张」的右边，多选也不会叠到别处
+    const right = Math.max(...sources.map((node) => node.x + node.w));
+    const x = at ? at.x - w / 2 : right + 80;
+    const y = at ? at.y - h / 2 : Math.min(...sources.map((node) => node.y));
     try {
       pushHistory();
       const { id } = await api.createTaskDraft({
         boardId,
         x: Math.round(x),
         y: Math.round(y),
-        connectFromIds: [fromId],
+        connectFromIds: sources.map((node) => node.id),
       });
       await invalidateBoard(boardId);
       setSelectedIds([id]);
       setSelectedEdgeId(null);
-      showNotice("生成节点立好了:点它写提示词,别的图也能连过来当参考");
+      showNotice(
+        sources.length > 1
+          ? `生成节点立好了:${sources.length} 张参考都连上了,写完提示词才开画`
+          : "生成节点立好了:点它写提示词,别的图也能连过来当参考",
+      );
     } catch (error) {
       showNotice(
         `没建成生成节点:${error instanceof Error ? error.message : String(error)}`,
@@ -2704,16 +2727,16 @@ export function App() {
   // 「文本」「上传文件」直接调各自已有的创建入口（它们本来就支持 connectFromIds）；
   // 「图片生成」见 createDraftDownstream —— 先立一个空生成节点，写词才排队。
   const spawnDownstream = (
-    fromId: string,
+    fromIds: string[],
     at: { x: number; y: number },
     kind: "text" | "upload",
   ) => {
     setCreateMenu(null);
     if (kind === "text") {
-      openTextEditor(at, [fromId], "提示词");
+      openTextEditor(at, fromIds, "提示词");
       return;
     }
-    openFilePicker(false, at, [fromId]);
+    openFilePicker(false, at, fromIds);
   };
 
   // P016B P1-2：节点内嵌写词条提交。
@@ -3204,6 +3227,12 @@ export function App() {
 
     if (portEl?.dataset.portFor && !panButton) {
       const fromId = portEl.dataset.portFor;
+      // P018：多选时从这个手柄拖出去，**所有选中节点各拉一根线** ——
+      // 一次把几张图连到同一个新节点上，不用一根一根拖（对着 TapNow 录屏做的）。
+      const fromIds =
+        selectedIds.includes(fromId) && selectedIds.length > 1
+          ? [...selectedIds]
+          : [fromId];
       if (!selectedIds.includes(fromId)) {
         setSelectedIds([fromId]);
         setSelectedEdgeId(null);
@@ -3214,11 +3243,12 @@ export function App() {
         mode: "connect",
         pointerId: event.pointerId,
         fromId,
+        fromIds,
         startX: pos.x,
         startY: pos.y,
         moved: false,
       };
-      setConnectDrag({ fromId, wx: world.x, wy: world.y, hoverId: null });
+      setConnectDrag({ fromIds, wx: world.x, wy: world.y, hoverId: null });
       return;
     }
 
@@ -3567,7 +3597,7 @@ export function App() {
       }
       const hover = visibleAtWorld(world.x, world.y, gesture.fromId);
       setConnectDrag({
-        fromId: gesture.fromId,
+        fromIds: gesture.fromIds,
         wx: world.x,
         wy: world.y,
         hoverId: hover?.id ?? null,
@@ -3775,18 +3805,23 @@ export function App() {
         return;
       }
       if (target) {
-        pushHistory();
-        createEdgeMutation.mutate({
-          fromId: gesture.fromId,
-          toId: target.id,
-          label: "参考",
-        });
+        // P018：多根线一起落到同一个目标上（跳过自己）
+        const sources = gesture.fromIds.filter((id) => id !== target.id);
+        if (sources.length > 0) {
+          pushHistory();
+          for (const fromId of sources) {
+            createEdgeMutation.mutate({ fromId, toId: target.id, label: "参考" });
+          }
+          if (sources.length > 1) {
+            showNotice(`${sources.length} 张已连到「${target.title}」`);
+          }
+        }
         return;
       }
       // P016B P0-3：拖到空白处松手 → 弹「在这里建下游节点」。
       // 松手在已有节点上仍走上面的直接连边，不弹菜单。
       setCreateMenu({
-        fromId: gesture.fromId,
+        fromIds: gesture.fromIds,
         sx: pos.x,
         sy: pos.y,
         wx: world.x,
@@ -4639,12 +4674,14 @@ export function App() {
                   </g>
                 );
               })}
+              {/* P018：多选时这里会是好几根虚线，一起汇到指针 */}
               {connectDrag &&
-                (() => {
-                  const from = nodeById.get(connectDrag.fromId);
+                connectDrag.fromIds.map((fromId) => {
+                  const from = nodeById.get(fromId);
                   if (!from) return null;
                   return (
                     <path
+                      key={fromId}
                       d={connectLineGeometry(from, connectDrag.wx, connectDrag.wy)}
                       fill="none"
                       stroke="#f2c572"
@@ -4653,7 +4690,7 @@ export function App() {
                       style={{ pointerEvents: "none" }}
                     />
                   );
-                })()}
+                })}
             </svg>
 
             {/* multi-selection outline */}
@@ -4678,6 +4715,7 @@ export function App() {
                   key={node.id}
                   node={node}
                   selected={selectedIds.includes(node.id)}
+                  selectedCount={selectedIds.length}
                   connectTarget={connectDrag?.hoverId === node.id}
                   inViewport={nodeInViewport(node)}
                   stackCount={stackCountByRep.get(node.id) ?? 1}
@@ -5662,7 +5700,7 @@ export function App() {
                   <button
                     type="button"
                     className={menuItem}
-                    onClick={() => void createDraftDownstream(srcNode.id, null)}
+                    onClick={() => void createDraftDownstream([srcNode.id], null)}
                   >
                     <Icon name="image" size={16} />
                     图片生成
@@ -5688,13 +5726,15 @@ export function App() {
               aria-label="在松手的位置建下游节点"
             >
               <p className="px-3 pb-1 pt-2 text-[11px] leading-relaxed text-[var(--dim)]">
-                引用「{nodeById.get(createMenu.fromId)?.title ?? "这张卡片"}」生成
+                {createMenu.fromIds.length > 1
+                  ? `引用这 ${createMenu.fromIds.length} 张生成`
+                  : `引用「${nodeById.get(createMenu.fromIds[0] ?? "")?.title ?? "这张卡片"}」生成`}
               </p>
               <button
                 type="button"
                 className={menuItem}
                 onClick={() =>
-                  void createDraftDownstream(createMenu.fromId, {
+                  void createDraftDownstream(createMenu.fromIds, {
                     x: createMenu.wx,
                     y: createMenu.wy,
                   })
@@ -5720,7 +5760,7 @@ export function App() {
                 className={menuItem}
                 onClick={() =>
                   void spawnDownstream(
-                    createMenu.fromId,
+                    createMenu.fromIds,
                     { x: createMenu.wx, y: createMenu.wy },
                     "text",
                   )
@@ -5735,7 +5775,7 @@ export function App() {
                 className={menuItem}
                 onClick={() =>
                   void spawnDownstream(
-                    createMenu.fromId,
+                    createMenu.fromIds,
                     { x: createMenu.wx, y: createMenu.wy },
                     "upload",
                   )
