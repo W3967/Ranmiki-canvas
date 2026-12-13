@@ -8,11 +8,14 @@
 import { useEffect, useRef, useState } from "react";
 import { Icon as CIcon } from "./lib/icon";
 import { STYLE_PRESETS, applyStyle } from "./lib/styles";
+import { imageRefCount, outOfRangeImageRef, refSlots } from "./lib/refSlots";
 
 export interface QuickComposerRef {
   id: string;
   title: string;
   thumbUrl?: string | null;
+  /** P0-1：能不能当参考图用。只有图才占「图1、图2…」的编号。 */
+  isImage?: boolean;
 }
 
 /** 生图通道（和对话抽屉同一套值）。 */
@@ -60,13 +63,29 @@ export function QuickComposer({
 
   useEffect(() => {
     if (!open) return;
-    setText("");
-    // 输入条是「松手」才出来的，等一帧再聚焦，免得和 keyup 抢焦点
+    // P0-2：打开时不重置输入 —— 上次写的那句还在，改一个字就能再生成。
+    // 输入条是「松手」才出来的，等一帧再聚焦，免得和 keyup 抢焦点。
     const timer = window.setTimeout(() => inputRef.current?.focus(), 40);
     return () => window.clearTimeout(timer);
   }, [open]);
 
   if (!open) return null;
+
+  // P0-1：参考图槽位。只有图占编号，编号顺序 = 数组顺序 = 后端收集顺序。
+  const slots = refSlots(
+    refs.map((ref) => ({ id: ref.id, isImage: ref.isImage ?? true })),
+  );
+  const refCount = imageRefCount(
+    refs.map((ref) => ({ id: ref.id, isImage: ref.isImage ?? true })),
+  );
+  const imageRefWarn = outOfRangeImageRef(text, refCount);
+
+  const clearAll = () => {
+    setText("");
+    setEnhanceError("");
+    onStyleChange("none");
+    inputRef.current?.focus();
+  };
 
   const submit = () => {
     const body = text.trim();
@@ -85,27 +104,43 @@ export function QuickComposer({
     >
       {refs.length > 0 && (
         <div className="mb-2 flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] text-[var(--dim)]">参考</span>
-          {refs.map((ref) => (
-            <span
-              key={ref.id}
-              className="flex max-w-[150px] items-center gap-1 rounded-full border border-[var(--border)] py-0.5 pl-0.5 pr-2 text-[11px] text-[var(--text)]"
-              style={{ background: "rgba(6,12,29,0.55)" }}
-              title={ref.title}
-            >
-              {ref.thumbUrl ? (
-                <img
-                  src={ref.thumbUrl}
-                  alt=""
-                  className="h-5 w-5 rounded-full object-cover"
-                  draggable={false}
-                />
-              ) : (
-                <span className="h-5 w-5 rounded-full" style={{ background: "var(--surface-raised)" }} />
-              )}
-              <span className="truncate">{ref.title}</span>
-            </span>
-          ))}
+          <span className="text-[11px] text-[var(--dim)]">
+            {refCount > 0 ? `参考 ${refCount} 张` : "参考"}
+          </span>
+          {refs.map((ref) => {
+            const slot = slots.get(ref.id);
+            return (
+              <span
+                key={ref.id}
+                className="flex max-w-[150px] items-center gap-1 rounded-full border border-[var(--border)] py-0.5 pl-0.5 pr-2 text-[11px] text-[var(--text)]"
+                style={{ background: "rgba(6,12,29,0.55)" }}
+                title={slot ? `${ref.title} · 第 ${slot} 张（提示词里写「图${slot}」）` : ref.title}
+              >
+                {slot ? (
+                  <span
+                    className="inline-flex h-5 shrink-0 items-center justify-center rounded-full px-1.5 text-[9.5px] font-semibold leading-none"
+                    style={{ background: "var(--accent)", color: "var(--on-accent)" }}
+                  >
+                    图{slot}
+                  </span>
+                ) : null}
+                {ref.thumbUrl ? (
+                  <img
+                    src={ref.thumbUrl}
+                    alt=""
+                    className="h-5 w-5 rounded-full object-cover"
+                    draggable={false}
+                  />
+                ) : (
+                  <span className="h-5 w-5 rounded-full" style={{ background: "var(--surface-raised)" }} />
+                )}
+                <span className="truncate">{ref.title}</span>
+              </span>
+            );
+          })}
+          {refCount > 1 && (
+            <span className="text-[10.5px] text-[var(--dim)]">可写「图1…图{refCount}」</span>
+          )}
         </div>
       )}
 
@@ -148,6 +183,20 @@ export function QuickComposer({
         <span className="hidden shrink-0 text-[11px] text-[var(--dim)] sm:inline">
           Enter 发送 · Esc 取消
         </span>
+        {/* P0-2：清空重来（只清这句和风格；参考图跟着画布选中走） */}
+        {(text.trim().length > 0 || style !== "none") && (
+          <button
+            type="button"
+            aria-label="清空这句话和风格"
+            title="清空这句话和风格，重新写"
+            className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border border-white/15 px-2.5 text-[11.5px] text-[var(--dim)] transition hover:border-white/40 hover:text-[var(--text)]"
+            style={{ minHeight: 0 }}
+            onClick={clearAll}
+          >
+            <CIcon name="refresh" size={12} />
+            清空
+          </button>
+        )}
         {/* P015-③：AI 帮写 —— 把一句话扩成完整提示词 */}
         <button
           type="button"
@@ -199,6 +248,12 @@ export function QuickComposer({
           </svg>
         </button>
       </div>
+
+      {imageRefWarn > 0 && (
+        <p className="mt-1.5 pl-1 text-[11px] text-[#f2c572]">
+          写了「图{imageRefWarn}」，但这次只有 {refCount} 张参考图，生成时会被忽略
+        </p>
+      )}
 
       {/* 通道：这里直接切，不用开对话抽屉 */}
       <div className="mt-2 flex flex-wrap items-center gap-1.5">

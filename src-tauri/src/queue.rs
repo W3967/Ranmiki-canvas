@@ -55,6 +55,11 @@ fn set_task_status(
 ///   - 资产库：`ref_node_ids` 里写成 `asset:<资产id>`（P015：生成时能直接从资产库挑图，
 ///     不用先把图拖到画布上再 @ 它）
 ///
+/// **返回顺序 = 用户看到的「图1、图2…」编号顺序**（P016B P0-1）：
+/// 按 `ref_node_ids` 原数组顺序收集，不排序、不去重。前端编号也按同一个数组顺序数，
+/// 两边对不上就会让用户写「图2」却取到第 3 张。没有图片数据的引用会被跳过（不占槽位），
+/// 前端也按同一条规则编号。
+///
 /// 先在锁内收集 key，出锁后再读文件，避免持锁做 IO。
 fn collect_ref_images(
     db: &Db,
@@ -85,6 +90,29 @@ fn collect_ref_images(
         result.push((format!("ref-{id}.png"), bytes));
     }
     Ok(result)
+}
+
+/// 提示词里有没有「图N」这种编号写法（也认繁体「圖」，顺手）。
+fn mentions_ref_slot(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    chars
+        .windows(2)
+        .any(|w| (w[0] == '图' || w[0] == '圖') && w[1].is_ascii_digit())
+}
+
+/// P016B P0-1：提示词里写「图1 / 图2」时，把编号和实际参考图顺序对上。
+///
+/// 参考图本来就按 `ref_node_ids` 顺序交给通道（`collect_ref_images` 不改顺序），
+/// 所以「图N」天然就是第 N 张 —— 但模型不知道这个约定，得在提示词里明说。
+/// 只给读得懂中文的文本模型（豆包两条通道）加；ComfyUI 走 CLIP 编码，塞中文说明反而添乱。
+fn with_ref_slot_hint(prompt: &str, ref_count: usize) -> String {
+    if ref_count == 0 || !mentions_ref_slot(prompt) {
+        return prompt.to_string();
+    }
+    format!(
+        "{prompt}\n\n[参考图编号] 本次共 {ref_count} 张参考图，按上传顺序编号为图1 … 图{ref_count}；\
+         提示词里的「图N」指第 N 张参考图，超出这个范围的编号视为不存在。"
+    )
 }
 
 /// 结果节点落在「板内最右侧」——即「生成结果」区。
@@ -211,7 +239,8 @@ pub fn run_image_task(
             "doubao" => {
                 let config = crate::doubao::DoubaoConfig::from_env();
                 let req = crate::doubao::DoubaoRequest {
-                    prompt: prompt.clone(),
+                    // P0-1：写「图2」时告诉模型编号怎么对（通道最多收 10 张，按实际能送的算）
+                    prompt: with_ref_slot_hint(&prompt, refs.len().min(10)),
                     ratio: ratio.clone(),
                     ref_images: refs.clone(),
                     count: task.count,
@@ -225,7 +254,8 @@ pub fn run_image_task(
             "doubao-app" => {
                 let config = crate::doubao_app::DoubaoAppConfig::from_env(&db.data_dir);
                 let req = crate::doubao_app::DoubaoAppRequest {
-                    prompt: prompt.clone(),
+                    // P0-1：同上，客户端拖图也是按顺序贴，最多 10 张
+                    prompt: with_ref_slot_hint(&prompt, refs.len().min(10)),
                     ref_images: refs.clone(),
                     count: task.count,
                 };

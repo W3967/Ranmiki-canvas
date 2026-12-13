@@ -13,7 +13,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FIELDS } from "./lib/fields";
 import { api, type ApiResponse } from "./api";
 import { STYLE_PRESETS, applyStyle } from "./lib/styles";
-import { shouldClearComposer } from "./keepDraft";
+import { imageRefCount, outOfRangeImageRef, refSlots } from "./lib/refSlots";
 import { PRESET_ASSETS } from "./presets";
 
 type Board = ApiResponse<typeof api, "getBoard">;
@@ -224,10 +224,11 @@ export function ChatDrawer({
     mutationFn: () => {
       const targetBoardId = boardIdRef.current;
       if (!targetBoardId) throw new Error("还没有打开画布");
-      const sentText = textRef.current;
+      // P0-1：参考图顺序就是编号顺序（图1、图2…），原样上传，后端 collect_ref_images
+      // 也按同一个顺序收集，两边才对得上。
       const sentRefs = refsRef.current.slice();
       // P015-②：风格标签作为后缀并进提示词
-      const sentBody = applyStyle(sentText.trim(), styleRef.current);
+      const sentBody = applyStyle(textRef.current.trim(), styleRef.current);
       return api
         .sendMessage({
           boardId: targetBoardId,
@@ -240,23 +241,11 @@ export function ChatDrawer({
           wake: true,
           channel,
         })
-        .then((result) => ({ ...result, boardId: targetBoardId, sentText, sentRefs }));
+        .then((result) => ({ ...result, boardId: targetBoardId }));
     },
     onSuccess: (result) => {
-      if (
-        shouldClearComposer({
-          currentBoardId: boardIdRef.current,
-          sentBoardId: result.boardId,
-          currentText: textRef.current,
-          sentText: result.sentText,
-          currentRefs: refsRef.current,
-          sentRefs: result.sentRefs,
-        })
-      ) {
-        setText("");
-        setRefs([]);
-        setMention(null);
-      }
+      // P0-2：生成后**不清空**写词条 —— 提示词、参考图、风格、参数都留着，
+      // 改一个字就能再生成一次。要换主题走「清空重来」。
       setSendError("");
       invalidateAll(result.boardId);
       if (result.taskNodeId) {
@@ -415,7 +404,28 @@ export function ChatDrawer({
         : "bg-white/5 text-[var(--dim)] hover:bg-white/10 hover:text-[var(--text)]"
     }`;
 
-  const refChip = (nodeId: string, removable: boolean): ReactNode => {
+  // P0-1：参考图槽位 —— 只有「能出图」的引用才占位，编号和提示词里的「图N」一一对应。
+  // asset:<id> 要资产还在；画布节点看有没有图片数据（后端 collect_ref_images 也只认
+  // image_blob_key，两边判断必须一致，否则编号会比实际少/多一张）。
+  const isImageRef = (id: string): boolean =>
+    id.startsWith("asset:")
+      ? assetsById.has(id.slice("asset:".length))
+      : Boolean(nodeById.get(id)?.imageBlobKey);
+  const slotsFor = (ids: readonly string[]) =>
+    refSlots(ids.map((id) => ({ id, isImage: isImageRef(id) })));
+
+  const slotBadge = (slot: number | undefined): ReactNode =>
+    slot ? (
+      <span
+        className="inline-flex h-[18px] shrink-0 items-center rounded-full px-1.5 text-[9.5px] font-semibold leading-none"
+        style={{ background: "var(--accent)", color: "var(--on-accent)" }}
+        title={`第 ${slot} 张参考图 —— 提示词里写「图${slot}」就指它`}
+      >
+        图{slot}
+      </span>
+    ) : null;
+
+  const refChip = (nodeId: string, removable: boolean, slot?: number): ReactNode => {
     // P015：资产库来的参考
     if (nodeId.startsWith("asset:")) {
       const asset = assetsById.get(nodeId.slice("asset:".length));
@@ -426,6 +436,7 @@ export function ChatDrawer({
           key={nodeId}
           className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-[rgba(122,197,242,0.45)] bg-[rgba(122,197,242,0.10)] py-0.5 pl-1 pr-2 text-xs text-[var(--text)]"
         >
+          {slotBadge(slot)}
           {src ? (
             <img src={src} alt="" className="h-5 w-5 shrink-0 rounded-full object-cover" />
           ) : (
@@ -456,6 +467,7 @@ export function ChatDrawer({
         key={nodeId}
         className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-[rgba(242,197,114,0.45)] bg-[rgba(242,197,114,0.10)] py-0.5 pl-1 pr-2 text-xs text-[var(--text)]"
       >
+        {slotBadge(slot)}
         {thumb ? (
           <img src={thumb} alt="" className="h-5 w-5 shrink-0 rounded-full object-cover" />
         ) : (
@@ -485,6 +497,28 @@ export function ChatDrawer({
         )}
       </span>
     );
+  };
+
+  // 一组引用一起渲染：编号按这组自己的顺序数（历史消息里的引用也一样）。
+  const refChips = (ids: readonly string[], removable: boolean): ReactNode => {
+    const slots = slotsFor(ids);
+    return ids.map((id) => refChip(id, removable, slots.get(id)));
+  };
+
+  // P0-1：当前参考图张数 / 提示词里越界的「图N」（只提醒，不拦发送）
+  const refCount = imageRefCount(
+    refs.map((id) => ({ id, isImage: isImageRef(id) })),
+  );
+  const imageRefWarn = outOfRangeImageRef(text, refCount);
+
+  // P0-2：清空重来 —— 想换主题时用，别让上一次的提示词/参考图挡着。
+  const resetComposer = () => {
+    setText("");
+    setRefs([]);
+    setMention(null);
+    setStyle("none");
+    setSendError("");
+    window.setTimeout(() => textareaRef.current?.focus(), 0);
   };
 
   const resultThumbs = (nodeIds: string[]): ReactNode => {
@@ -572,7 +606,7 @@ export function ChatDrawer({
         </div>
         {task.refNodeIds.length > 0 && (
           <div className="mt-2 flex flex-wrap gap-1.5">
-            {task.refNodeIds.map((id) => refChip(id, false))}
+            {refChips(task.refNodeIds, false)}
           </div>
         )}
         {task.status === "pending" && (
@@ -777,7 +811,7 @@ export function ChatDrawer({
                       {message.body}
                       {message.refNodeIds.length > 0 && (
                         <div className="mt-2 flex flex-wrap gap-1.5">
-                          {message.refNodeIds.map((id) => refChip(id, false))}
+                          {refChips(message.refNodeIds, false)}
                         </div>
                       )}
                       {!isUser && resultThumbs(message.resultNodeIds)}
@@ -944,9 +978,15 @@ export function ChatDrawer({
           <p className="mt-1.5 text-[11.5px] text-[#ff8a8a]">帮写失败：{enhanceError}</p>
         )}
 
-        {/* 参考区常显：没有引用时也要能看到「资产」入口 */}
+        {/* 参考区常显：没有引用时也要能看到「资产」入口。
+            P0-1：chip 带编号，有图时直接提示「图1…图N」怎么指代。 */}
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5" aria-label="已引用的节点">
-          {refs.map((id) => refChip(id, true))}
+          {refChips(refs, true)}
+          {refCount > 0 && (
+            <span className="text-[11px] text-[var(--dim)]">
+              参考 {refCount} 张{refCount > 1 ? ` · 可写「图1…图${refCount}」指代` : " · 可写「图1」指代"}
+            </span>
+          )}
           <button
             type="button"
             aria-label="从资产库选参考图"
@@ -957,7 +997,25 @@ export function ChatDrawer({
             <CIcon name="folder" size={11} />
             资产
           </button>
+          {/* P0-2：生成后写词条不清空，想换主题就走这里 */}
+          {(text.trim().length > 0 || refs.length > 0 || style !== "none") && (
+            <button
+              type="button"
+              aria-label="清空提示词和参考图，重新开始"
+              title="清空提示词、参考图和风格，重新开始"
+              className="ml-auto inline-flex min-h-6 items-center gap-1 rounded-full border border-white/15 px-2 py-0.5 text-[11.5px] text-[var(--dim)] transition hover:border-white/40 hover:text-[var(--text)]"
+              onClick={resetComposer}
+            >
+              <CIcon name="refresh" size={11} />
+              清空重来
+            </button>
+          )}
         </div>
+        {imageRefWarn > 0 && (
+          <p className="mt-1.5 text-[11.5px] text-[#f2c572]">
+            提示词里写了「图{imageRefWarn}」，但这次只有 {refCount} 张参考图，生成时会被忽略
+          </p>
+        )}
 
         {assetPickerOpen && (
           <div

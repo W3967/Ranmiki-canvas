@@ -4722,7 +4722,14 @@ export function App() {
             refs={selectedIds
               .map((id) => nodeById.get(id))
               .filter((n): n is CanvasNode => n !== undefined)
-              .map((n) => ({ id: n.id, title: n.title, thumbUrl: n.thumbUrl ?? null }))}
+              .map((n) => ({
+                id: n.id,
+                title: n.title,
+                thumbUrl: n.thumbUrl ?? null,
+                // P016B P0-1：只有真能出图的节点才占「图1/图2」编号，
+                // 判断条件和后端 collect_ref_images（只认 image_blob_key）保持一致。
+                isImage: Boolean(n.imageBlobKey),
+              }))}
             busy={composerBusy}
             channel={quickChannel}
             onChannelChange={(next) => {
