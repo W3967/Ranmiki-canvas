@@ -775,6 +775,9 @@ export function createMockApi(): StarCanvasApi {
           refNodeIds: [...args.refNodeIds],
           resultNodeIds: [],
           error: null,
+          provider: args.channel ?? "comfy",
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
         };
         message.taskId = task.id;
 

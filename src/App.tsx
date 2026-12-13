@@ -4055,6 +4055,36 @@ export function App() {
     showNotice(`已解散分组「${group.title}」,节点都在`);
   };
 
+  // P016B P1-1：整组执行 —— 一个组 = 一条可复用的生成链路，一键把它再跑一遍。
+  //
+  // 为什么是「重排队列」而不是「严格按拓扑逐个等」：
+  //   - 队列本来就是并发跑，等上游完成要前端轮询几分钟，收益不抵复杂；
+  //   - 每个任务的提示词和参考图都存在任务记录里，重跑就是「用同一套再出一版」；
+  //   - 正在跑 / 排队的任务**跳过**：run_image_task 只挡终态，同一任务并发跑会出两份。
+  const runGroupTasks = (group: CanvasGroup) => {
+    const members = nodesRef.current.filter((node) => node.groupId === group.id);
+    const tasks = members
+      .filter((node) => node.kind === "task")
+      .map((node) => taskByNodeId.get(node.id))
+      .filter((task): task is GenTask => task !== undefined);
+    const runnable = tasks
+      .filter((task) => task.status !== "pending" && task.status !== "generating")
+      .sort((a, b) => a.createdAt - b.createdAt);
+    const busy = tasks.length - runnable.length;
+    if (runnable.length === 0) {
+      showNotice(
+        tasks.length > 0 ? "组里的任务都在排队或生成中" : "这个组里没有任务节点",
+        "error",
+      );
+      return;
+    }
+    pushHistory();
+    for (const task of runnable) retryTaskMutation.mutate(task.id);
+    showNotice(
+      `「${group.title}」${runnable.length} 个任务重新排队${busy > 0 ? `,跳过 ${busy} 个正在跑的` : ""}`,
+    );
+  };
+
   const flushGestureToCurrentBoard = () => {
     const gesture = gestureRef.current;
     if (!gesture) return;
@@ -4558,6 +4588,16 @@ export function App() {
                     </span>
                     <span className="shrink-0 text-[11px] text-[var(--dim)]">{memberCount}</span>
                     <span data-canvas-ui className="flex shrink-0 items-center">
+                      {/* P016B P1-1：整组执行 —— 把组里跑完的任务重新排队（最小可用的工作流） */}
+                      <button
+                        type="button"
+                        aria-label={`执行分组「${group.title}」里的生成任务`}
+                        title="整组执行:把组里跑完的任务重新排队"
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-full text-[var(--dim)] hover:bg-white/10 hover:text-[var(--text)]"
+                        onClick={() => runGroupTasks(group)}
+                      >
+                        <Icon name="play" size={13} />
+                      </button>
                       <button
                         type="button"
                         aria-label={`给分组「${group.title}」改名`}

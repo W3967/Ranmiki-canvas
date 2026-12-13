@@ -142,6 +142,11 @@ export interface GenTask {
   refNodeIds: string[];
   resultNodeIds: string[];
   error: string | null;
+  /** 生图通道：comfy / doubao / doubao-app */
+  provider?: string | null;
+  /** 创建/更新时间（毫秒）。整组执行按创建时间排队。 */
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface Conversation {
