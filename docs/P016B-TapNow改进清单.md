@@ -476,3 +476,19 @@ cargo test --test data_layer      # 27 passed
 参考顺序 = `selectedIds` 的顺序（框选按节点顺序、Shift 点选按点的顺序），和「图1/图2」编号一致。
 
 **验证**：`npm run typecheck` ✅、`npm run build` ✅。
+
+### P019 · 加号收敛：多选时只在选区外给一个（2026-12-13，帝君反馈）
+
+**现象**：选中多张后，每张图旁边都挂着自己的加号和工具条，满屏都是；TapNow 是整体一个。
+
+**改法**（只动 `App.tsx`）
+- 节点上的工具条 + 加号：多选时**选中的节点不再显示**，只有 hover 一个没被选中的节点才露出它自己的
+  （`soloChrome = selectedCount <= 1 || (!selected && hovered)`）。
+- 选区整体那个加号（虚线框右侧）改成**只在多选时出现**——单选时就近用节点自己的加号，不再两个挤在一起。
+- 整体加号支持拖动：**点 = 弹「引用这 N 张生成」菜单；拖 = 把选中的一起连出去**
+  （和节点手柄同一条连线手势，pointerdown 里单独识别 `data-connect-bulk`，在「浮层不参与手势」判断之前处理）。
+- **顺手把三套重复菜单合并了**：以前「节点加号 → 引用该节点生成」「选区加号 → 下一步节点」「拖到空白 → 建下游」
+  是三个不同的菜单；现在统一成 `createMenu`（图片生成 / 文本 / 上传），删掉 `quickGen`、`plusMenuOpen`、
+  `continueFromSelection` 一套。落位也统一：点加号立在卡片右侧 +80，拖到空白以落点为中心。
+
+**验证**：`npm run typecheck` ✅、`npm run build` ✅。

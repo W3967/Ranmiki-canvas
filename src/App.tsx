@@ -308,7 +308,10 @@ const NodeView = memo(function NodeView({
       : node.status === "baseline"
         ? "rgba(242,197,114,0.65)"
         : "var(--border)";
-  const showChrome = inViewport && (hovered || selected);
+  // P019：多选时节点上不再各挂一套工具条 / 加号 —— 选区右侧有一个整体的加号，
+  // 干净得多，也和 TapNow 一样。只有「hover 一个没被选中的节点」时才露出它自己的。
+  const soloChrome = selectedCount <= 1 || (!selected && hovered);
+  const showChrome = inViewport && soloChrome;
 
   const hoverButton =
     "inline-flex h-8 w-8 items-center justify-center rounded-full text-[var(--text)] transition-colors hover:bg-white/12 active:bg-white/20";
@@ -1224,7 +1227,7 @@ type Gesture =
   | { mode: "drag"; pointerId: number; nodeId: string; startSX: number; startSY: number; orig: Map<string, Geom>; bbox: Rect; moved: boolean; downTime: number; wasSelected: boolean }
   | { mode: "groupDrag"; pointerId: number; groupId: string; startSX: number; startSY: number; origGroup: Rect; orig: Map<string, Geom>; moved: boolean }
   | { mode: "resize"; pointerId: number; nodeId: string; corner: string; startWX: number; startWY: number; orig: Geom; isImage: boolean; moved: boolean }
-  | { mode: "connect"; pointerId: number; fromId: string; fromIds: string[]; startX: number; startY: number; moved: boolean }
+  | { mode: "connect"; pointerId: number; fromId: string; fromIds: string[]; bulk?: boolean; startX: number; startY: number; moved: boolean }
   | { mode: "pinch"; ids: [number, number]; startDist: number; worldMid: { x: number; y: number }; vpStart: Viewport };
 
 type EditorState =
@@ -1355,7 +1358,6 @@ export function App() {
   const [contextMenu, setContextMenu] = useState<
     (MenuPos & { nodeId: string | null; groupId: string | null }) | null
   >(null);
-  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [galleryStackId, setGalleryStackId] = useState<string | null>(null);
   const [groupDialog, setGroupDialog] = useState<
     | { mode: "create"; nodeIds: string[] }
@@ -1382,8 +1384,6 @@ export function App() {
   const [checklistOpen, setChecklistOpen] = useState(false);
   // P008：设置/用量弹层
   const [settingsOpen, setSettingsOpen] = useState(false);
-  // P012c：卡片加号 → 「引用该节点生成」浮层（位置是画布容器内的屏幕坐标）
-  const [quickGen, setQuickGen] = useState<{ nodeId: string; sx: number; sy: number } | null>(null);
   // P016B P0-3：从节点手柄拖到空白处松手 → 弹「在这里建下游节点」菜单。
   // P018：多选时拖出来的是好几根线，fromIds 全记下来，一次连到同一个新节点上。
   // sx/sy 是屏幕坐标（菜单定位），wx/wy 是松手的世界坐标（新节点落位）。
@@ -2662,14 +2662,21 @@ export function App() {
     [],
   );
 
-  // P012c：卡片右侧的加号 —— 点一下弹出「引用该节点生成」。
-  // 浮层位置按卡片右侧边缘换算成屏幕坐标（和选中节点的 + 菜单同一套做法）。
-  // 不用 useCallback：它读 toScreen（依赖 vp），普通函数每次渲染重建最不容易出现旧闭包。
-  const openQuickGen = (nodeId: string) => {
+  // P019：节点右侧那个加号，和选区整体的加号、和拖到空白松手，弹的是**同一个**菜单
+  // （引用这几张生成：图片生成 / 文本 / 上传）。以前这里有两条不同的菜单，容易混淆。
+  // 落点：新节点立在卡片右侧 +80（把中心点往回推 w/2）。
+  const openRefMenu = (nodeId: string) => {
     const node = nodeById.get(nodeId);
     if (!node) return;
     const anchor = toScreen(node.x + node.w, node.y + node.h / 2);
-    setQuickGen({ nodeId, sx: Math.round(anchor.x + 14), sy: Math.round(anchor.y) });
+    setCreateMenu({
+      fromIds: [nodeId],
+      sx: Math.round(anchor.x + 14),
+      sy: Math.round(anchor.y),
+      wx: node.x + node.w + 200,
+      // 生成节点是 240×180，落位按中心算 —— 往回推半个高度，顶部才和源卡片齐平
+      wy: node.y + 90,
+    });
   };
 
   // P017：对着 TapNow 的实际做法改的「图片生成」。
@@ -2691,7 +2698,6 @@ export function App() {
       .map((id) => nodeById.get(id))
       .filter((node): node is CanvasNode => node !== undefined);
     setCreateMenu(null);
-    setQuickGen(null);
     if (!boardId || sources.length === 0) return;
     const w = 240;
     const h = 180;
@@ -2930,8 +2936,6 @@ export function App() {
         else if (contextMenu) setContextMenu(null);
         else if (addMenu) setAddMenu(null);
         else if (createMenu) setCreateMenu(null);
-        else if (plusMenuOpen) setPlusMenuOpen(false);
-        else if (quickGen) setQuickGen(null);
         else if (searchOpen) setSearchOpen(false);
         else if (galleryStackId) setGalleryStackId(null);
         else if (lightbox) setLightbox(null);
@@ -3086,8 +3090,6 @@ export function App() {
     contextMenu,
     addMenu,
     createMenu,
-    plusMenuOpen,
-    quickGen,
     composerOpen,
     inlineComposer,
     searchOpen,
@@ -3175,7 +3177,37 @@ export function App() {
   };
 
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if ((event.target as HTMLElement).closest("[data-canvas-ui]")) return;
+    const rawTarget = event.target as HTMLElement;
+    // P019：选区整体那个加号 —— 点=引用菜单，拖=把选中的一起连出去。
+    // 它在 data-canvas-ui 里，所以必须在统一的「浮层不参与手势」判断之前处理。
+    const bulkEl = rawTarget.closest<HTMLElement>("[data-connect-bulk]");
+    if (bulkEl && event.button === 0 && !spaceHeldRef.current) {
+      const pos = eventPos(event);
+      pointersRef.current.set(event.pointerId, pos);
+      try {
+        containerRef.current?.setPointerCapture(event.pointerId);
+      } catch {
+        /* capture is best-effort */
+      }
+      const world = toWorld(pos.x, pos.y);
+      const fromIds = [...selectedIdsRef.current];
+      if (fromIds.length === 0) return;
+      setHintVisible(false);
+      setCreateMenu(null);
+      gestureRef.current = {
+        mode: "connect",
+        pointerId: event.pointerId,
+        fromId: fromIds[0] ?? "",
+        fromIds,
+        bulk: true,
+        startX: pos.x,
+        startY: pos.y,
+        moved: false,
+      };
+      setConnectDrag({ fromIds, wx: world.x, wy: world.y, hoverId: null });
+      return;
+    }
+    if (rawTarget.closest("[data-canvas-ui]")) return;
     const pos = eventPos(event);
     pointersRef.current.set(event.pointerId, pos);
     try {
@@ -3186,8 +3218,6 @@ export function App() {
     setHintVisible(false);
     setAddMenu(null);
     setContextMenu(null);
-    setPlusMenuOpen(false);
-    setQuickGen(null);
     setCreateMenu(null);
 
     if (pointersRef.current.size === 2) {
@@ -3801,7 +3831,19 @@ export function App() {
       setConnectDrag(null);
       // P012c：没拖动 = 点了加号 → 弹「引用该节点生成」；拖了 = 照旧连线。
       if (!gesture.moved) {
-        openQuickGen(gesture.fromId);
+        // P019：选区整体加号 —— 弹「引用这 N 张生成」，落点用选区中心
+        if (gesture.bulk) {
+          const box = selectionBBox;
+          setCreateMenu({
+            fromIds: [...gesture.fromIds],
+            sx: pos.x,
+            sy: pos.y,
+            wx: box ? box.x + box.w / 2 : world.x,
+            wy: box ? box.y + box.h / 2 : world.y,
+          });
+          return;
+        }
+        openRefMenu(gesture.fromId);
         return;
       }
       if (target) {
@@ -4120,20 +4162,6 @@ export function App() {
         })()
       : null;
 
-  const continueFromSelection = (kind: "text" | "image") => {
-    if (!selectionBBox) return;
-    const atWorld = {
-      x: selectionBBox.x + selectionBBox.w + 260,
-      y: selectionBBox.y + selectionBBox.h / 2,
-    };
-    setPlusMenuOpen(false);
-    if (kind === "text") {
-      openTextEditor(atWorld, [...selectedIds], "提示词");
-    } else {
-      openFilePicker(false, atWorld, [...selectedIds]);
-    }
-  };
-
   const groupSelection = () => {
     if (selectedIds.length < 2) return;
     setGroupDialog({ mode: "create", nodeIds: expandIds(selectedIds) });
@@ -4345,7 +4373,6 @@ export function App() {
     setSearchOpen(false);
     setSearchQuery("");
     setAddMenu(null);
-    setPlusMenuOpen(false);
     setCreateMenu(null);
     setInlineComposer(null);
     cancelInlineComposer();
@@ -5236,57 +5263,35 @@ export function App() {
             </div>
           )}
 
-          {/* selection + button (continue from selection) */}
-          {bboxScreen && selectedIds.length > 0 && !connectDrag && !composerOpen && (
+          {/* selection + button (continue from selection)
+              P019：这是「选区整体」的那一个加号 —— 多选时节点上不再各挂一个。
+              点 = 弹引用菜单；拖 = 把选中的一起连出去（和节点手柄同一条手势）。 */}
+          {bboxScreen && selectedIds.length > 1 && !connectDrag && !composerOpen && (
             <div data-canvas-ui className="absolute z-30" style={{ left: bboxScreen.right + 26, top: bboxScreen.midY }}>
               <button
                 type="button"
-                aria-label="从选中节点继续创建下游节点"
-                title="从这里继续:新建下游节点并自动连线"
+                data-connect-bulk
+                aria-label={
+                  selectedIds.length > 1
+                    ? `引用选中的 ${selectedIds.length} 个节点生成（拖动可一起连出去）`
+                    : "从选中节点继续创建下游节点"
+                }
+                title={
+                  selectedIds.length > 1
+                    ? `点 = 引用这 ${selectedIds.length} 张生成；拖 = 一起连出去`
+                    : "从这里继续:新建下游节点并自动连线"
+                }
                 className="flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full shadow-2xl transition-transform hover:scale-110"
                 style={{
                   background: "var(--accent)",
                   color: "var(--on-accent)",
                   border: "2px solid #0a1226",
+                  cursor: "crosshair",
+                  touchAction: "none",
                 }}
-                onClick={() => setPlusMenuOpen((v) => !v)}
               >
                 <Icon name="plus" size={19} />
               </button>
-              {plusMenuOpen && (
-                <div
-                  className="canvas-fade-in absolute left-11 top-0 w-52 -translate-y-1/2 rounded-2xl border border-[var(--border)] p-1.5 shadow-2xl backdrop-blur"
-                  style={{ background: "rgba(16,26,52,0.96)" }}
-                  role="menu"
-                  aria-label="选择下一步节点类型"
-                >
-                  <p className="px-3 pb-1 pt-2 text-[11px] text-[var(--dim)]">
-                    下一步节点(自动连线{selectedIds.length > 1 ? `,连接全部 ${selectedIds.length} 个` : ""})
-                  </p>
-                  <button type="button" className={menuItem} onClick={() => continueFromSelection("text")}>
-                    <Icon name="type" size={16} />
-                    文本节点
-                    <span className="ml-auto text-[11px] text-[var(--dim)]">提示词 / 备注</span>
-                  </button>
-                  <button type="button" className={menuItem} onClick={() => continueFromSelection("image")}>
-                    <Icon name="image" size={16} />
-                    图片/视频节点
-                    <span className="ml-auto text-[11px] text-[var(--dim)]">上传文件</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={menuItem}
-                    onClick={() => {
-                      setPlusMenuOpen(false);
-                      setChatOpen(true);
-                    }}
-                  >
-                    <Icon name="chat" size={16} />
-                    让未晞生成
-                    <span className="ml-auto text-[11px] text-[var(--dim)]">对话发任务</span>
-                  </button>
-                </div>
-              )}
             </div>
           )}
 
@@ -5679,39 +5684,6 @@ export function App() {
               </div>
             </div>
           )}
-
-          {/* P012c：卡片右侧加号 → 引用该节点生成（浮层锚在卡片右边，不建中间节点） */}
-          {quickGen &&
-            (() => {
-              const srcNode = nodeById.get(quickGen.nodeId);
-              if (!srcNode) return null;
-              return (
-                <div
-                  data-canvas-ui
-                  className="canvas-fade-in absolute z-40 w-56 rounded-2xl border border-[var(--border)] p-1.5 shadow-2xl backdrop-blur"
-                  style={{
-                    ...clampMenu(quickGen.sx, quickGen.sy, 224, 160),
-                    background: "rgba(16,26,52,0.96)",
-                  }}
-                  role="menu"
-                  aria-label="引用该节点生成"
-                >
-                  <p className="px-3 pb-1 pt-2 text-[11px] text-[var(--dim)]">引用该节点生成</p>
-                  <button
-                    type="button"
-                    className={menuItem}
-                    onClick={() => void createDraftDownstream([srcNode.id], null)}
-                  >
-                    <Icon name="image" size={16} />
-                    图片生成
-                    <span className="ml-auto text-[11px] text-[var(--dim)]">写词再画</span>
-                  </button>
-                  <p className="px-3 pb-1.5 pt-1 text-[10px] leading-relaxed text-[var(--dim)]">
-                    只接图片通道 · 视频/音频还没有
-                  </p>
-                </div>
-              );
-            })()}
 
           {/* P016B P0-3：从节点手柄拖到空白处松手 → 在这里建下游节点（一步建好并连边） */}
           {createMenu && (
