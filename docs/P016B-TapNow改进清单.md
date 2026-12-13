@@ -267,3 +267,27 @@ cargo test --test data_layer      # 27 passed
 **验证**：`npm run typecheck` ✅、`npm run build` ✅、`cargo check` ✅、`cargo test --test data_layer` 27 passed、`node src/lib/refSlots.check.ts` ok。
 
 **没做**：P0-1 验收第三条「端到端跑一次豆包通道核对 `refNodeIds` 顺序」需要帝君在场点一次（会消耗通道额度），留给验收时做。
+
+### 批次 2 · P0-3 + P1-6（2026-12-13 完成，待帝君验收）
+
+**P0-3 拖出即建下游节点**
+
+- 节点右侧的 ⊕ 手柄本来就有（hover / 选中才显示），不用新增。
+- 原来「从手柄拖到空白处松手」什么都不发生；现在松手会弹「引用「这张卡片」生成」菜单，位置就在松手点：
+  - **图片生成** → 直接发起生图任务（和点加号生成同一条链路），任务卡**以松手点为中心**落位，自动连「生成自」边；
+  - **文本节点** → 复用 `openTextEditor(at, [fromId])`，建好即连边；
+  - **上传图片/视频** → 复用 `openFilePicker(false, at, [fromId])`；
+  - **视频生成** → 列出来但禁用（通道没接，点不出来才不会建一个注定失败的任务）。
+- 松手落在**已有节点上**仍是直接连边，不弹菜单（老行为不动）。
+- 后端：`send_message` / `enqueue_media_message` 新增 `anchor_world_x/y`；给了就落 `(x - w/2, y - h/2)`，`anchor_node_id` 仍决定连线标签（「生成自」）。
+- 新测试 `dragged_task_lands_centered_on_release_point`。
+
+**P1-6 双击空白 → 分组菜单**
+
+- 双击空白原本就弹「添加节点」菜单（`handleEmptyClick` 的 380ms 判定；不与节点双击、空格平移冲突，已确认）。
+- 这次按 TapNow 分成两组：
+  - **添加节点**：文本节点 / 让未晞生成
+  - **添加资源**：图片·视频节点 / 上传图片·视频（可多选）
+- 不做 TapNow 的「辅助工具」（剪辑时间线 / 3D 片场）—— 帝君定的边界：画布只负责做画。
+
+**验证**：`npm run typecheck` ✅、`npm run build` ✅、`cargo check` ✅、`cargo test --test data_layer` 28 passed。

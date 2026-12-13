@@ -723,6 +723,9 @@ async fn send_message(
     channel: Option<String>,
     // P012c：卡片加号发起时传发起卡片 id，任务节点落它右侧 +80px
     anchor_node_id: Option<String>,
+    // P016B P0-3：从节点手柄拖到空白处发起时，任务节点直接落在松手点（世界坐标）
+    anchor_world_x: Option<f64>,
+    anchor_world_y: Option<f64>,
     // Tauri 注入，用于生成完成后弹系统通知
     app: tauri::AppHandle,
 ) -> Result<serde_json::Value, String> {
@@ -751,6 +754,8 @@ async fn send_message(
                 &duration_tier,
                 channel.as_deref(),
                 anchor_node_id.as_deref(),
+                anchor_world_x,
+                anchor_world_y,
             )?;
             // P007：图片任务投进后台队列——先返回给前端（状态是 pending），
             // 真正的生图在另一个 blocking 线程里跑，前端 4s 轮询看状态推进。
@@ -777,6 +782,9 @@ async fn send_message(
 ///
 /// `anchor_node_id`：P012c 的卡片加号生成传发起卡片；任务节点落它右侧 +80px，
 /// 连线标签用「生成自」（上游产物喂下游）。对话抽屉发起传 None，维持原来的行为。
+///
+/// `anchor_world_x` / `anchor_world_y`：P016B P0-3 从节点手柄拖到空白处生成 ——
+/// 任务节点直接落在松手点。位置优先于 `anchor_node_id`，连线标签仍按锚点算。
 #[allow(clippy::too_many_arguments)]
 pub fn enqueue_media_message(
     database: &Db,
@@ -789,6 +797,8 @@ pub fn enqueue_media_message(
     duration_tier: &str,
     channel: Option<&str>,
     anchor_node_id: Option<&str>,
+    anchor_world_x: Option<f64>,
+    anchor_world_y: Option<f64>,
 ) -> Result<serde_json::Value, String> {
     let conn = database.lock();
     let now = now_ms();
@@ -815,13 +825,17 @@ pub fn enqueue_media_message(
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
-    // 有锚点就落在发起卡片右侧 +80；没有就是老行为 (0,0)。
-    let (node_x, node_y) = match anchor_node_id {
-        Some(id) => match db::get_node(&conn, board_id, id)? {
-            Some(anchor) => (anchor.x + anchor.w + 80.0, anchor.y),
+    let (task_w, task_h) = if mode == "video" { (300.0, 220.0) } else { (280.0, 200.0) };
+    // 有锚点就落在发起卡片右侧 +80；给了松手点就以松手点为中心；都没有就是老行为 (0,0)。
+    let (node_x, node_y) = match (anchor_world_x, anchor_world_y) {
+        (Some(cx), Some(cy)) => (cx - task_w / 2.0, cy - task_h / 2.0),
+        _ => match anchor_node_id {
+            Some(id) => match db::get_node(&conn, board_id, id)? {
+                Some(anchor) => (anchor.x + anchor.w + 80.0, anchor.y),
+                None => (0.0, 0.0),
+            },
             None => (0.0, 0.0),
         },
-        None => (0.0, 0.0),
     };
     let task_node = CanvasNode {
         id: task_node_id.clone(),
@@ -832,8 +846,8 @@ pub fn enqueue_media_message(
         status: None,
         x: node_x,
         y: node_y,
-        w: if mode == "video" { 300.0 } else { 280.0 },
-        h: if mode == "video" { 220.0 } else { 200.0 },
+        w: task_w,
+        h: task_h,
         z: max_z + 1,
         preset_key: None,
         image_blob_key: None,

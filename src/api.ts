@@ -303,6 +303,11 @@ export interface SendMessageArgs {
    * （卡片加号生成走这条），不给就维持原来的行为（对话抽屉发起）。
    */
   anchorNodeId?: string;
+  /**
+   * P016B P0-3：任务节点直接落在画布的这个世界坐标（从节点手柄拖到空白处生成）。
+   * 优先于 anchorNodeId 的「右侧 +80」，两者可以同时给：位置用这个，连线标签仍按锚点算。
+   */
+  anchorWorld?: { x: number; y: number };
 }
 
 export interface SendMessageResult {
@@ -733,6 +738,8 @@ function createTauriApi(): StarCanvasApi {
         wake: args.wake,
         channel: args.channel ?? "comfy",
         anchorNodeId: args.anchorNodeId ?? null,
+        anchorWorldX: args.anchorWorld?.x ?? null,
+        anchorWorldY: args.anchorWorld?.y ?? null,
       });
     },
 

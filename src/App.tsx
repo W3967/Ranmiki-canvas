@@ -1340,6 +1340,15 @@ export function App() {
   // P012c：卡片加号 → 「引用该节点生成」浮层（位置是画布容器内的屏幕坐标）
   const [quickGen, setQuickGen] = useState<{ nodeId: string; sx: number; sy: number } | null>(null);
   const [quickGenBusy, setQuickGenBusy] = useState(false);
+  // P016B P0-3：从节点手柄拖到空白处松手 → 弹「在这里建下游节点」菜单。
+  // sx/sy 是屏幕坐标（菜单定位），wx/wy 是松手的世界坐标（新节点落位）。
+  const [createMenu, setCreateMenu] = useState<{
+    fromId: string;
+    sx: number;
+    sy: number;
+    wx: number;
+    wy: number;
+  } | null>(null);
   // P012d：按住空格松手弹出的快捷输入（空格+拖动仍然是平移）
   // 只存「开没开」，参考图不存快照 —— 跟着当前选中实时变，换选中的卡片时缩略图跟着换。
   const [composerOpen, setComposerOpen] = useState(false);
@@ -2584,6 +2593,55 @@ export function App() {
     }
   };
 
+  // P016B P0-3：从节点手柄拖到空白处松手 → 选一个下游类型，一步建好节点并连边。
+  // 「图片生成」= 发起生图任务（任务卡落在松手点，和点加号生成是同一套链路）；
+  // 「文本」「上传文件」直接调各自已有的创建入口（它们本来就支持 connectFromIds）。
+  const spawnDownstream = async (
+    fromId: string,
+    at: { x: number; y: number },
+    kind: "image" | "text" | "upload",
+  ) => {
+    setCreateMenu(null);
+    const boardId = boardIdRef.current;
+    const source = nodeById.get(fromId);
+    if (!boardId || !source) return;
+    if (kind === "text") {
+      openTextEditor(at, [fromId], "提示词");
+      return;
+    }
+    if (kind === "upload") {
+      openFilePicker(false, at, [fromId]);
+      return;
+    }
+    // 提示词沿用这张卡片自带的（和卡片加号一致），上游当唯一参考图
+    const prompt = source.prompt?.trim() || source.body.trim() || source.title;
+    try {
+      pushHistory();
+      await api.sendMessage({
+        boardId,
+        body: prompt,
+        refNodeIds: [fromId],
+        mode: "image",
+        ratio: "1:1",
+        count: 1,
+        durationTier: "medium",
+        wake: true,
+        channel: quickChannel,
+        // anchorNodeId 决定连线标签（生成自），anchorWorld 决定任务卡落位
+        anchorNodeId: fromId,
+        anchorWorld: at,
+      });
+      await invalidateBoard(boardId);
+      await invalidateConversation(boardId);
+      showNotice("已发起生成，任务卡落在松手的位置");
+    } catch (error) {
+      showNotice(
+        `没发起生成:${error instanceof Error ? error.message : String(error)}`,
+        "error",
+      );
+    }
+  };
+
   // P012d：快捷输入条提交。走和对话抽屉同一条链路（api.sendMessage），
   // 所以对话记录、任务状态、结果落位全都复用，不另起一套。
   const submitComposer = async (text: string) => {
@@ -2923,6 +2981,7 @@ export function App() {
     setContextMenu(null);
     setPlusMenuOpen(false);
     setQuickGen(null);
+    setCreateMenu(null);
 
     if (pointersRef.current.size === 2) {
       clearLongPress();
@@ -3507,7 +3566,17 @@ export function App() {
           toId: target.id,
           label: "参考",
         });
+        return;
       }
+      // P016B P0-3：拖到空白处松手 → 弹「在这里建下游节点」。
+      // 松手在已有节点上仍走上面的直接连边，不弹菜单。
+      setCreateMenu({
+        fromId: gesture.fromId,
+        sx: pos.x,
+        sy: pos.y,
+        wx: world.x,
+        wy: world.y,
+      });
     }
   };
 
@@ -3914,6 +3983,7 @@ export function App() {
     setSearchQuery("");
     setAddMenu(null);
     setPlusMenuOpen(false);
+    setCreateMenu(null);
     setChecklistOpen(false);
     setConfirmDeleteKey(null);
     setEditor(null);
@@ -5216,12 +5286,89 @@ export function App() {
               );
             })()}
 
+          {/* P016B P0-3：从节点手柄拖到空白处松手 → 在这里建下游节点（一步建好并连边） */}
+          {createMenu && (
+            <div
+              data-canvas-ui
+              className="canvas-fade-in absolute z-40 w-64 rounded-2xl border border-[var(--border)] p-1.5 shadow-2xl backdrop-blur"
+              style={{
+                ...clampMenu(createMenu.sx, createMenu.sy, 256, 268),
+                background: "rgba(16,26,52,0.96)",
+              }}
+              role="menu"
+              aria-label="在松手的位置建下游节点"
+            >
+              <p className="px-3 pb-1 pt-2 text-[11px] leading-relaxed text-[var(--dim)]">
+                引用「{nodeById.get(createMenu.fromId)?.title ?? "这张卡片"}」生成
+              </p>
+              <button
+                type="button"
+                className={menuItem}
+                onClick={() =>
+                  void spawnDownstream(
+                    createMenu.fromId,
+                    { x: createMenu.wx, y: createMenu.wy },
+                    "image",
+                  )
+                }
+              >
+                <Icon name="image" size={16} />
+                图片生成
+                <span className="ml-auto text-[11px] text-[var(--dim)]">未晞画一张</span>
+              </button>
+              <button
+                type="button"
+                className={menuItem}
+                disabled
+                title="视频通道还没接，先不做"
+                style={{ opacity: 0.45, cursor: "not-allowed" }}
+              >
+                <Icon name="film" size={16} />
+                视频生成
+                <span className="ml-auto text-[11px] text-[var(--dim)]">通道未接</span>
+              </button>
+              <button
+                type="button"
+                className={menuItem}
+                onClick={() =>
+                  void spawnDownstream(
+                    createMenu.fromId,
+                    { x: createMenu.wx, y: createMenu.wy },
+                    "text",
+                  )
+                }
+              >
+                <Icon name="type" size={16} />
+                文本节点
+                <span className="ml-auto text-[11px] text-[var(--dim)]">提示词</span>
+              </button>
+              <button
+                type="button"
+                className={menuItem}
+                onClick={() =>
+                  void spawnDownstream(
+                    createMenu.fromId,
+                    { x: createMenu.wx, y: createMenu.wy },
+                    "upload",
+                  )
+                }
+              >
+                <Icon name="upload" size={16} />
+                上传图片/视频
+                <span className="ml-auto text-[11px] text-[var(--dim)]">放这里</span>
+              </button>
+              <p className="px-3 pb-2 pt-1.5 text-[11px] leading-relaxed text-[var(--dim)]">
+                拖到已有卡片上松手 = 直接连线，不弹这个菜单。
+              </p>
+            </div>
+          )}
+
           {/* add menu */}
           {addMenu && (
             <div
               data-canvas-ui
               className="canvas-fade-in absolute z-40 w-60 rounded-2xl border border-[var(--border)] p-1.5 shadow-2xl backdrop-blur"
-              style={{ ...clampMenu(addMenu.sx, addMenu.sy, 240, 220), background: "rgba(16,26,52,0.96)" }}
+              style={{ ...clampMenu(addMenu.sx, addMenu.sy, 240, 306), background: "rgba(16,26,52,0.96)" }}
               role="menu"
               aria-label="添加节点菜单"
             >
@@ -5239,6 +5386,22 @@ export function App() {
                 文本节点
                 <span className="ml-auto text-[11px] text-[var(--dim)]">T</span>
               </button>
+              <button
+                type="button"
+                className={menuItem}
+                onClick={() => {
+                  setAddMenu(null);
+                  setChatOpen(true);
+                }}
+              >
+                <Icon name="chat" size={16} />
+                让未晞生成
+                <span className="ml-auto text-[11px] text-[var(--dim)]">C</span>
+              </button>
+              {/* P016B P1-6：双击空白分两组 —— 上面是「节点」，这里是「资源」 */}
+              <p className="mt-1 border-t border-white/10 px-3 pb-1 pt-2.5 text-[11px] text-[var(--dim)]">
+                添加资源
+              </p>
               <button
                 type="button"
                 className={menuItem}
@@ -5264,18 +5427,6 @@ export function App() {
                 <Icon name="upload" size={16} />
                 上传图片/视频
                 <span className="ml-auto text-[11px] text-[var(--dim)]">可多选</span>
-              </button>
-              <button
-                type="button"
-                className={menuItem}
-                onClick={() => {
-                  setAddMenu(null);
-                  setChatOpen(true);
-                }}
-              >
-                <Icon name="chat" size={16} />
-                让未晞生成
-                <span className="ml-auto text-[11px] text-[var(--dim)]">C</span>
               </button>
               <p className="px-3 pb-2 pt-1.5 text-[11px] leading-relaxed text-[var(--dim)]">
                 也可以把图片/视频直接拖进画布,或复制后粘贴。

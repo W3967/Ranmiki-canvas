@@ -1557,6 +1557,8 @@ fn image_mode_does_not_call_deepseek() {
         "medium",
         None,
         None,
+        None,
+        None,
     )
     .unwrap();
     assert_eq!(result["wakeState"], "queued");
@@ -1851,6 +1853,8 @@ fn anchored_task_lands_right_of_card_with_generated_edge() {
         "medium",
         None,
         Some("src"),
+        None,
+        None,
     )
     .unwrap();
     let task_node_id = enqueued["taskNodeId"].as_str().unwrap().to_string();
@@ -1903,6 +1907,8 @@ fn chat_style_task_stays_at_origin_with_reference_edge() {
         "medium",
         None,
         None,
+        None,
+        None,
     )
     .unwrap();
     let task_node_id = enqueued["taskNodeId"].as_str().unwrap().to_string();
@@ -1925,4 +1931,56 @@ fn chat_style_task_stays_at_origin_with_reference_edge() {
         .find(|e| e.to_id == task_node_id)
         .expect("参考连线要在");
     assert_eq!(edge.label, "参考");
+}
+
+// --- P016B P0-3：从节点手柄拖到空白处生成 ----------------------------------
+
+/// 拖到空白处松手：任务节点以松手点为中心落位（图片任务卡 280×200），
+/// 连线标签仍按锚点算「生成自」—— 位置用松手点，不退回「右侧 +80」。
+#[test]
+fn dragged_task_lands_centered_on_release_point() {
+    let dir = tmp_dir("dropped-task");
+    let database = Db::open(&dir).unwrap();
+    let board_id = "board-drop";
+    {
+        let conn = database.lock();
+        db::create_board(&conn, board_id, "松手板", 1).unwrap();
+        db::upsert_node(&conn, &sample_node(board_id, "src", "上游卡片")).unwrap();
+    }
+
+    let enqueued = ranmiki_canvas_lib::enqueue_media_message(
+        &database,
+        board_id,
+        "顺着这张画",
+        &["src".to_string()],
+        "image",
+        "1:1",
+        1,
+        "medium",
+        None,
+        Some("src"),
+        Some(500.0),
+        Some(300.0),
+    )
+    .unwrap();
+    let task_node_id = enqueued["taskNodeId"].as_str().unwrap().to_string();
+
+    let conn = database.lock();
+    let data = db::get_board_data(&conn, board_id).unwrap();
+    let task_node = data
+        .nodes
+        .iter()
+        .find(|n| n.id == task_node_id)
+        .expect("任务节点该建出来");
+    assert_eq!(
+        (task_node.x, task_node.y),
+        (500.0 - 280.0 / 2.0, 300.0 - 200.0 / 2.0),
+        "任务节点该以松手点为中心"
+    );
+    let edge = data
+        .edges
+        .iter()
+        .find(|e| e.to_id == task_node_id)
+        .expect("上游到任务节点要有连线");
+    assert_eq!(edge.label, "生成自", "从卡片拖出来的下游连线标签");
 }
