@@ -108,6 +108,91 @@ input[type="range"].zoom-slider::-moz-range-thumb {
   }
 }
 
+/* P016B P1-3：生成中节点的覆盖层（扫描线 + 星点 + 内发光）。
+   低配版，只求「一眼看出在生成」；系统开了减少动效时只剩静态光晕。 */
+@keyframes gen-scan {
+  0% {
+    top: -25%;
+    opacity: 0;
+  }
+  15% {
+    opacity: 0.85;
+  }
+  85% {
+    opacity: 0.85;
+  }
+  100% {
+    top: 105%;
+    opacity: 0;
+  }
+}
+.gen-scan-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 24%;
+  pointer-events: none;
+  background: linear-gradient(
+    180deg,
+    rgba(155, 140, 242, 0) 0%,
+    rgba(155, 140, 242, 0.22) 55%,
+    rgba(242, 197, 114, 0.42) 100%
+  );
+  animation: gen-scan 2.8s ease-in-out infinite;
+}
+
+@keyframes gen-twinkle {
+  0%,
+  100% {
+    opacity: 0.12;
+    transform: scale(0.7);
+  }
+  50% {
+    opacity: 0.9;
+    transform: scale(1.2);
+  }
+}
+.gen-star {
+  position: absolute;
+  border-radius: 999px;
+  background: #f2c572;
+  box-shadow: 0 0 6px rgba(242, 197, 114, 0.8);
+  pointer-events: none;
+  animation: gen-twinkle 2.2s ease-in-out infinite;
+}
+
+@keyframes gen-glow {
+  0%,
+  100% {
+    box-shadow:
+      inset 0 0 0 1.5px rgba(155, 140, 242, 0.35),
+      inset 0 0 22px rgba(155, 140, 242, 0.1);
+  }
+  50% {
+    box-shadow:
+      inset 0 0 0 1.5px rgba(155, 140, 242, 0.72),
+      inset 0 0 34px rgba(242, 197, 114, 0.18);
+  }
+}
+.gen-glow {
+  pointer-events: none;
+  animation: gen-glow 2.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gen-scan-line,
+  .gen-star,
+  .gen-glow {
+    animation: none;
+  }
+  .gen-scan-line {
+    display: none;
+  }
+  .gen-star {
+    opacity: 0.35;
+  }
+}
+
 /* 空间版靠 tailwindcss-safe-area 插件提供 pb-safe（App.tsx 4 处、ChatDrawer 1 处）。
    Tauri 桌面端没有刘海/手势条，给等价定义：桌面即普通底部内边距，
    1.25rem 与调用处同排的 p-5 同量级，保持原视觉。

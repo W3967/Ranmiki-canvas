@@ -42,6 +42,7 @@ import { SettingsPanel } from "./SettingsPanel";
 import { Sidebar } from "./Sidebar";
 import { QuickComposer, type QuickComposerChannel } from "./QuickComposer";
 import { InlineComposer } from "./InlineComposer";
+import { GeneratingOverlay } from "./lib/GeneratingOverlay";
 import { ASSET_DRAG_TYPE } from "./lib/assetDrag";
 import { listen } from "@tauri-apps/api/event";
 import { save } from "@tauri-apps/plugin-dialog";
@@ -291,6 +292,8 @@ const NodeView = memo(function NodeView({
     ? CHECKLIST_ITEMS.filter((item) => node.checklist?.[item]).length
     : 0;
   const taskMeta = taskStatus ? TASK_STATUS_META[taskStatus] : null;
+  // P016B P1-3：生成中的节点盖一层动效，让「正在跑」一眼可辨
+  const generating = taskStatus === "pending" || taskStatus === "generating";
   const status = node.status ? STATUS_META[node.status] : null;
   const borderColor = connectTarget
     ? "#f2c572"
@@ -549,6 +552,7 @@ const NodeView = memo(function NodeView({
                       ? "已取消,打开对话可以重试"
                       : "任务占位节点"}
             </div>
+            {generating && <GeneratingOverlay />}
           </div>
         ) : (
           <div className="flex h-full flex-col px-4 py-3.5" style={{ pointerEvents: "none" }}>
@@ -3627,8 +3631,13 @@ export function App() {
             }
             // P016B P1-2：单击节点 → 节点下方浮出写词条。
             // 锁定的不给改；多选状态下也不弹（那是在批量操作，不是要改哪一张）。
+            // P1-3：正在生成/排队的任务节点也不弹 —— 提示词这会儿改了也不生效。
             const singleSelection = !gesture.wasSelected || selectedIds.length === 1;
-            if (!node.locked && singleSelection) scheduleInlineComposer(node.id);
+            const liveStatus = taskByNodeId.get(node.id)?.status;
+            const generatingNode = liveStatus === "pending" || liveStatus === "generating";
+            if (!node.locked && singleSelection && !generatingNode) {
+              scheduleInlineComposer(node.id);
+            }
           }
         }
       }

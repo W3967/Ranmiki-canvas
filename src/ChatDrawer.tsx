@@ -22,15 +22,59 @@ type Conversation = ApiResponse<typeof api, "getConversation">;
 export type ChatMessage = Conversation["messages"][number];
 export type GenTask = Conversation["tasks"][number];
 type Mode = "chat" | "image" | "video";
-type Ratio = "1:1" | "3:4" | "4:3" | "9:16" | "16:9" | "21:9";
+// P016B P1-5：比例补到 11 档（+2:3 / 3:2 / 4:5 / 5:4 / 9:21）。
+// 后端两条通道都同步加了映射（`size_for_ratio`），换通道构图不会变。
+type Ratio =
+  | "1:1"
+  | "3:4"
+  | "4:3"
+  | "2:3"
+  | "3:2"
+  | "4:5"
+  | "5:4"
+  | "9:16"
+  | "16:9"
+  | "9:21"
+  | "21:9";
 type DurationTier = "short" | "medium" | "long";
 
-const RATIOS: Ratio[] = ["1:1", "3:4", "4:3", "9:16", "16:9", "21:9"];
+const RATIOS: Ratio[] = [
+  "1:1",
+  "3:4",
+  "4:3",
+  "2:3",
+  "3:2",
+  "4:5",
+  "5:4",
+  "9:16",
+  "16:9",
+  "9:21",
+  "21:9",
+];
 const DURATIONS: { value: DurationTier; label: string }[] = [
   { value: "short", label: "短 · 约5秒" },
   { value: "medium", label: "中 · 约10秒" },
   { value: "long", label: "长 · 约15秒" },
 ];
+
+/** 生图通道：短名字 + 费用口径（P016B P1-7：生成前就能看出这一张花不花钱）。 */
+const CHANNELS = [
+  { value: "comfy", label: "本机 ComfyUI", cost: "免费", hint: "本机 ComfyUI，零费用" },
+  { value: "doubao", label: "豆包 API", cost: "按张计费", hint: "火山方舟，按张计费" },
+  // P014：驱动本机豆包电脑版，用客户端权益/免费额度
+  {
+    value: "doubao-app",
+    label: "豆包客户端",
+    cost: "吃客户端额度",
+    hint: "用本机豆包客户端的会员权益/免费额度",
+  },
+] as const;
+
+const CHANNEL_LABELS: Record<"comfy" | "doubao" | "doubao-app", string> = {
+  comfy: "本机 ComfyUI",
+  doubao: "豆包 API",
+  "doubao-app": "豆包客户端",
+};
 
 export const TASK_STATUS_META: Record<
   GenTask["status"],
@@ -165,6 +209,8 @@ export function ChatDrawer({
   const [ratio, setRatio] = useState<Ratio>("3:4");
   const [count, setCount] = useState(1);
   const [durationTier, setDurationTier] = useState<DurationTier>("medium");
+  // P016B P1-5：参数面板默认收着，抽屉下面只留一行摘要
+  const [paramsOpen, setParamsOpen] = useState(false);
   // P007B：生图通道。本机 ComfyUI 零费用；豆包走火山方舟（按张计费）。
   // P014：豆包客户端走本机客户端权益/免费额度。
   const [channel, setChannel] = useState<"comfy" | "doubao" | "doubao-app">("comfy");
@@ -856,87 +902,120 @@ export function ChatDrawer({
           ))}
         </div>
 
+        {/* P016B P1-5：参数收进一个可折叠面板 —— 默认只留一行摘要，
+            点开才是比例 / 数量 / 通道 / 时长（TapNow 的「16:9 · 1K」也是这个结构）。 */}
         {mode !== "chat" && (
-          <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-            <span className="text-[11.5px] text-[var(--dim)]">比例</span>
-            {RATIOS.map((r) => (
-              <button
-                key={r}
-                type="button"
-                aria-pressed={ratio === r}
-                aria-label={`比例 ${r}`}
-                className={chipButton(ratio === r)}
-                onClick={() => setRatio(r)}
-              >
-                {r}
-              </button>
-            ))}
-          </div>
-        )}
-        {mode === "image" && (
-          <div className="mt-2 flex items-center gap-1.5">
-            <span className="text-[11.5px] text-[var(--dim)]">数量</span>
-            {[1, 2, 3, 4].map((n) => (
-              <button
-                key={n}
-                type="button"
-                aria-pressed={count === n}
-                aria-label={`生成 ${n} 张`}
-                className={chipButton(count === n)}
-                onClick={() => setCount(n)}
-              >
-                {n} 张
-              </button>
-            ))}
-          </div>
-        )}
-        {mode === "image" && (
-          <div className="mt-2 flex flex-wrap items-center gap-1.5">
-            <span className="text-[11.5px] text-[var(--dim)]">通道</span>
-            {(
-              [
-                { value: "comfy", label: "本机 ComfyUI" },
-                { value: "doubao", label: "豆包 API" },
-                // P014：驱动本机豆包电脑版，用客户端权益/免费额度
-                { value: "doubao-app", label: "豆包客户端" },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.value}
-                type="button"
-                aria-pressed={channel === opt.value}
-                aria-label={`生图通道 ${opt.label}`}
-                className={chipButton(channel === opt.value)}
-                onClick={() => {
-                  setChannel(opt.value);
-                  setChannelTouched(true);
-                }}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-        )}
-        {mode === "image" && channel === "doubao-app" && count > 1 && (
-          <p className="mt-1 text-[11px] leading-relaxed text-[var(--dim)]">
-            豆包一次可能出多张；够 {count} 张就停，不够才自动补发（每次补发算一次额度）
-          </p>
-        )}
-        {mode === "video" && (
-          <div className="mt-2 flex flex-wrap items-center gap-1.5">
-            <span className="text-[11.5px] text-[var(--dim)]">时长</span>
-            {DURATIONS.map((d) => (
-              <button
-                key={d.value}
-                type="button"
-                aria-pressed={durationTier === d.value}
-                aria-label={`时长 ${d.label}`}
-                className={chipButton(durationTier === d.value)}
-                onClick={() => setDurationTier(d.value)}
-              >
-                {d.label}
-              </button>
-            ))}
+          <div className="mt-2.5">
+            <button
+              type="button"
+              aria-expanded={paramsOpen}
+              aria-label="展开或收起生成参数"
+              className="flex w-full items-center gap-2 rounded-xl border border-[var(--border)] bg-white/[0.03] px-3 py-2 text-left text-[12.5px] text-[var(--text)] transition-colors hover:bg-white/[0.07]"
+              onClick={() => setParamsOpen((v) => !v)}
+            >
+              <CIcon name="layers" size={14} />
+              <span className="min-w-0 flex-1 truncate">
+                {mode === "image"
+                  ? `${ratio} · ${count} 张 · ${CHANNEL_LABELS[channel]}`
+                  : `${ratio} · ${DURATIONS.find((d) => d.value === durationTier)?.label ?? ""}`}
+              </span>
+              {/* P016B P1-7：这张图花不花钱，生成前就写在按钮旁边 */}
+              {mode === "image" && (
+                <span
+                  className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium leading-none"
+                  style={{
+                    color: channel === "doubao" ? "#f2c572" : "#8fd0a8",
+                    border: `1px solid ${channel === "doubao" ? "rgba(242,197,114,0.55)" : "rgba(143,208,168,0.55)"}`,
+                  }}
+                  title={CHANNELS.find((c) => c.value === channel)?.hint}
+                >
+                  {CHANNELS.find((c) => c.value === channel)?.cost}
+                </span>
+              )}
+              <span className="shrink-0 text-[11px] text-[var(--dim)]">
+                {paramsOpen ? "收起" : "参数"}
+              </span>
+            </button>
+
+            {paramsOpen && (
+              <div className="mt-2 space-y-2 rounded-xl border border-[var(--border)] p-2.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="w-8 shrink-0 text-[11.5px] text-[var(--dim)]">比例</span>
+                  {RATIOS.map((r) => (
+                    <button
+                      key={r}
+                      type="button"
+                      aria-pressed={ratio === r}
+                      aria-label={`比例 ${r}`}
+                      className={chipButton(ratio === r)}
+                      onClick={() => setRatio(r)}
+                    >
+                      {r}
+                    </button>
+                  ))}
+                </div>
+                {mode === "image" && (
+                  <div className="flex items-center gap-1.5">
+                    <span className="w-8 shrink-0 text-[11.5px] text-[var(--dim)]">数量</span>
+                    {[1, 2, 3, 4].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        aria-pressed={count === n}
+                        aria-label={`生成 ${n} 张`}
+                        className={chipButton(count === n)}
+                        onClick={() => setCount(n)}
+                      >
+                        {n} 张
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {mode === "video" && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="w-8 shrink-0 text-[11.5px] text-[var(--dim)]">时长</span>
+                    {DURATIONS.map((d) => (
+                      <button
+                        key={d.value}
+                        type="button"
+                        aria-pressed={durationTier === d.value}
+                        aria-label={`时长 ${d.label}`}
+                        className={chipButton(durationTier === d.value)}
+                        onClick={() => setDurationTier(d.value)}
+                      >
+                        {d.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {mode === "image" && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="w-8 shrink-0 text-[11.5px] text-[var(--dim)]">通道</span>
+                    {CHANNELS.map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        aria-pressed={channel === opt.value}
+                        aria-label={`生图通道 ${opt.label}`}
+                        title={opt.hint}
+                        className={chipButton(channel === opt.value)}
+                        onClick={() => {
+                          setChannel(opt.value);
+                          setChannelTouched(true);
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {mode === "image" && channel === "doubao-app" && count > 1 && (
+                  <p className="text-[11px] leading-relaxed text-[var(--dim)]">
+                    豆包一次可能出多张；够 {count} 张就停，不够才自动补发（每次补发算一次额度）
+                  </p>
+                )}
+              </div>
+            )}
           </div>
         )}
 
