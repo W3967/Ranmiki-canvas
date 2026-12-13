@@ -12,6 +12,8 @@ import a character sheet as a template board, then generate every new image from
 reference with a lock list attached. The lineage chain is always visible — when a result
 collapses, go back to the original and regenerate instead of patching a bad image.
 
+![Starry Canvas](assets/showcase.png)
+
 ## Features
 
 - **Infinite canvas**: DOM nodes + SVG edges, wheel zoom, space-drag pan, box/multi-select, minimap, search
