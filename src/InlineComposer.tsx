@@ -57,7 +57,7 @@ export function InlineComposer({
         <input
           ref={inputRef}
           defaultValue={initial}
-          placeholder="改一句再画，或让它换个样子…"
+          placeholder="写清要画什么，用这张当参考…"
           aria-label="提示词"
           className="min-w-0 flex-1 bg-transparent text-[13.5px] text-[var(--text)] outline-none placeholder:text-[var(--dim)]"
           style={{ minHeight: 0 }}
@@ -122,7 +122,7 @@ export function InlineComposer({
         </button>
       </div>
       <p className="mt-1.5 truncate pl-1 text-[10.5px] leading-none text-[var(--dim)]">
-        以「{title}」为参考重画 · Enter 生成 · Esc 收起
+        以「{title}」为参考生成 · Enter 发起 · Esc 收起
       </p>
     </div>
   );

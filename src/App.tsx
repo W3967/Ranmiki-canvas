@@ -1370,7 +1370,6 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   // P012c：卡片加号 → 「引用该节点生成」浮层（位置是画布容器内的屏幕坐标）
   const [quickGen, setQuickGen] = useState<{ nodeId: string; sx: number; sy: number } | null>(null);
-  const [quickGenBusy, setQuickGenBusy] = useState(false);
   // P016B P0-3：从节点手柄拖到空白处松手 → 弹「在这里建下游节点」菜单。
   // sx/sy 是屏幕坐标（菜单定位），wx/wy 是松手的世界坐标（新节点落位）。
   const [createMenu, setCreateMenu] = useState<{
@@ -1384,6 +1383,14 @@ export function App() {
   const [inlineComposer, setInlineComposer] = useState<string | null>(null);
   // 单击后延一小会儿再弹 —— 得先让双击有机会取消它，否则双击打开大图时会闪一下
   const inlineTimerRef = useRef<number | undefined>(undefined);
+  // P016B 修复：「图片生成」不直接发任务，先弹写词条，用户写了提示词才生成。
+  // at = null 是点加号发起（任务卡落右侧）；给了坐标是拖到空白（任务卡落松手点）。
+  const [spawnDraft, setSpawnDraft] = useState<{
+    fromId: string;
+    sx: number;
+    sy: number;
+    at: { x: number; y: number } | null;
+  } | null>(null);
   // P012d：按住空格松手弹出的快捷输入（空格+拖动仍然是平移）
   // 只存「开没开」，参考图不存快照 —— 跟着当前选中实时变，换选中的卡片时缩略图跟着换。
   const [composerOpen, setComposerOpen] = useState(false);
@@ -2652,88 +2659,77 @@ export function App() {
     setQuickGen({ nodeId, sx: Math.round(anchor.x + 14), sy: Math.round(anchor.y) });
   };
 
-  const runQuickGen = async (node: CanvasNode) => {
-    const boardId = boardIdRef.current;
-    setQuickGen(null);
-    if (!boardId) return;
-    // 提示词沿用这张卡片自带的：生成结果节点带着当时的 prompt，图文节点带着正文；
-    // 都没有就退回标题（至少比空着强，用户可以在对话里改）。
-    const prompt = node.prompt?.trim() || node.body.trim() || node.title;
-    setQuickGenBusy(true);
-    try {
-      pushHistory();
-      await api.sendMessage({
-        boardId,
-        body: prompt,
-        refNodeIds: [node.id],
-        mode: "image",
-        ratio: "1:1",
-        count: 1,
-        durationTier: "medium",
-        wake: true,
-        // 关键：告诉后端从哪张卡片发起的，任务节点才会长在它右边
-        anchorNodeId: node.id,
-      });
-      await invalidateBoard(boardId);
-      await invalidateConversation(boardId);
-      showNotice("已从这张卡片发起图片生成，新卡片长在它右边");
-    } catch (error) {
-      showNotice(
-        `没发起生成:${error instanceof Error ? error.message : String(error)}`,
-        "error",
-      );
-    } finally {
-      setQuickGenBusy(false);
-    }
-  };
-
-  // P016B P0-3：从节点手柄拖到空白处松手 → 选一个下游类型，一步建好节点并连边。
-  // 「图片生成」= 发起生图任务（任务卡落在松手点，和点加号生成是同一套链路）；
-  // 「文本」「上传文件」直接调各自已有的创建入口（它们本来就支持 connectFromIds）。
-  const spawnDownstream = async (
+  // P012c → 修复：「点加号 → 图片生成」不再拿标题硬凑提示词直接跑。
+  // 之前是 prompt || body || title，等于没问就替你画一张；现在先弹写词条，写了才发任务。
+  //
+  // 两种入口共用一套草稿：
+  //   - 点加号（anchor 为 null）：任务卡落在发起节点右边
+  //   - 拖到空白再选图片生成（anchor 为松手点）：任务卡以松手点为中心落位
+  const openSpawnDraft = (
     fromId: string,
-    at: { x: number; y: number },
-    kind: "image" | "text" | "upload",
+    sx: number,
+    sy: number,
+    at: { x: number; y: number } | null,
   ) => {
     setCreateMenu(null);
+    setQuickGen(null);
+    setSpawnDraft({ fromId, sx, sy, at });
+  };
+
+  // 「图片生成」真正的执行：用户写完提示词、按了 Enter 才走到这里。
+  const fireSpawnImage = async (
+    fromId: string,
+    at: { x: number; y: number } | null,
+    prompt: string,
+  ) => {
     const boardId = boardIdRef.current;
     const source = nodeById.get(fromId);
-    if (!boardId || !source) return;
-    if (kind === "text") {
-      openTextEditor(at, [fromId], "提示词");
-      return;
-    }
-    if (kind === "upload") {
-      openFilePicker(false, at, [fromId]);
-      return;
-    }
-    // 提示词沿用这张卡片自带的（和卡片加号一致），上游当唯一参考图
-    const prompt = source.prompt?.trim() || source.body.trim() || source.title;
+    setSpawnDraft(null);
+    const body = prompt.trim();
+    if (!boardId || !source || !body) return;
     try {
       pushHistory();
       await api.sendMessage({
         boardId,
-        body: prompt,
+        body,
         refNodeIds: [fromId],
         mode: "image",
-        ratio: "1:1",
+        // 沿用这张图原来的比例，续画/重画都不会突然变形
+        ratio: source.ratio ?? "1:1",
         count: 1,
         durationTier: "medium",
         wake: true,
         channel: quickChannel,
-        // anchorNodeId 决定连线标签（生成自），anchorWorld 决定任务卡落位
+        // anchorNodeId 决定连线标签（生成自）；anchorWorld 决定任务卡落位
         anchorNodeId: fromId,
-        anchorWorld: at,
+        ...(at ? { anchorWorld: at } : {}),
       });
       await invalidateBoard(boardId);
       await invalidateConversation(boardId);
-      showNotice("已发起生成，任务卡落在松手的位置");
+      showNotice(at ? "已发起生成,任务卡落在松手的位置" : "已发起生成,任务卡长在它右边");
     } catch (error) {
       showNotice(
         `没发起生成:${error instanceof Error ? error.message : String(error)}`,
         "error",
       );
     }
+  };
+
+  // P016B P0-3：从节点手柄拖到空白处松手 → 选一个下游类型。
+  // 「文本」「上传文件」直接调各自已有的创建入口（它们本来就支持 connectFromIds）；
+  // 「图片生成」不再在这里发任务 —— 先在松手点弹写词条（见 openSpawnDraft / fireSpawnImage），
+  // 用户写了提示词才生成。之前拿标题当提示词直接跑，等于没问就替你画。
+  const spawnDownstream = (
+    fromId: string,
+    at: { x: number; y: number },
+    kind: "text" | "upload",
+  ) => {
+    setCreateMenu(null);
+    if (kind === "text") {
+      openTextEditor(at, [fromId], "提示词");
+      return;
+    }
+    openFilePicker(false, at, [fromId]);
   };
 
   // P016B P1-2：节点内嵌写词条提交 —— 以这个节点为参考重画，任务卡长在它右边。
@@ -2906,6 +2902,7 @@ export function App() {
           setInlineComposer(null);
           cancelInlineComposer();
         }
+        else if (spawnDraft) setSpawnDraft(null);
         else if (chatOpen && !contextMenu && !addMenu) setChatOpen(false);
         else if (contextMenu) setContextMenu(null);
         else if (addMenu) setAddMenu(null);
@@ -3070,6 +3067,7 @@ export function App() {
     quickGen,
     composerOpen,
     inlineComposer,
+    spawnDraft,
     searchOpen,
     galleryStackId,
     lightbox,
@@ -3169,6 +3167,7 @@ export function App() {
     setPlusMenuOpen(false);
     setQuickGen(null);
     setCreateMenu(null);
+    setSpawnDraft(null);
 
     if (pointersRef.current.size === 2) {
       clearLongPress();
@@ -4088,6 +4087,20 @@ export function App() {
         })()
       : null;
 
+  // P016B 修复：写词条草稿（图片生成）出现在菜单原来的位置，写完才发起任务
+  const spawnDraftTarget = spawnDraft ? nodeById.get(spawnDraft.fromId) : undefined;
+  const spawnDraftPos =
+    spawnDraft && size.width > 0 && size.height > 0
+      ? (() => {
+          const width = 360;
+          return {
+            left: clamp(spawnDraft.sx - 20, 8, Math.max(8, size.width - width - 8)),
+            top: clamp(spawnDraft.sy + 8, 8, Math.max(8, size.height - 96)),
+            width,
+          };
+        })()
+      : null;
+
   const continueFromSelection = (kind: "text" | "image") => {
     if (!selectionBBox) return;
     const atWorld = {
@@ -4316,6 +4329,7 @@ export function App() {
     setPlusMenuOpen(false);
     setCreateMenu(null);
     setInlineComposer(null);
+    setSpawnDraft(null);
     cancelInlineComposer();
     setChecklistOpen(false);
     setConfirmDeleteKey(null);
@@ -5195,6 +5209,27 @@ export function App() {
             />
           )}
 
+          {/* P016B 修复：「图片生成」的写词条 —— 不写提示词就不发任务 */}
+          {spawnDraft && spawnDraftTarget && spawnDraftPos && (
+            <InlineComposer
+              key={`spawn-${spawnDraftTarget.id}`}
+              left={spawnDraftPos.left}
+              top={spawnDraftPos.top}
+              width={spawnDraftPos.width}
+              title={spawnDraftTarget.title}
+              initial={spawnDraftTarget.prompt ?? ""}
+              busy={composerBusy}
+              onCancel={() => setSpawnDraft(null)}
+              onSubmit={(text) =>
+                void fireSpawnImage(spawnDraftTarget.id, spawnDraft.at, text)
+              }
+              onOpenDrawer={() => {
+                setSpawnDraft(null);
+                setChatOpen(true);
+              }}
+            />
+          )}
+
           {hintVisible && boardReady && !boardEmpty && selectedIds.length === 0 && (
             <div className="pointer-events-none absolute bottom-[68px] left-1/2 z-20 w-max max-w-[88%] -translate-x-1/2 rounded-2xl border border-[var(--border)] bg-[rgba(10,18,38,0.85)] px-4 py-2 text-center text-xs leading-relaxed text-[var(--dim)] backdrop-blur sm:bottom-3 sm:rounded-full">
               左侧 + 添加 · 双击空白新建 · 卡片右侧 + 引用它生成 · 左边栏和未晞对话
@@ -5654,12 +5689,11 @@ export function App() {
                   <button
                     type="button"
                     className={menuItem}
-                    disabled={quickGenBusy}
-                    onClick={() => void runQuickGen(srcNode)}
+                    onClick={() => openSpawnDraft(srcNode.id, quickGen.sx, quickGen.sy, null)}
                   >
                     <Icon name="image" size={16} />
                     图片生成
-                    <span className="ml-auto text-[11px] text-[var(--dim)]">ComfyUI</span>
+                    <span className="ml-auto text-[11px] text-[var(--dim)]">写词再画</span>
                   </button>
                   <p className="px-3 pb-1.5 pt-1 text-[10px] leading-relaxed text-[var(--dim)]">
                     只接图片通道 · 视频/音频还没有
@@ -5687,16 +5721,15 @@ export function App() {
                 type="button"
                 className={menuItem}
                 onClick={() =>
-                  void spawnDownstream(
-                    createMenu.fromId,
-                    { x: createMenu.wx, y: createMenu.wy },
-                    "image",
-                  )
+                  openSpawnDraft(createMenu.fromId, createMenu.sx, createMenu.sy, {
+                    x: createMenu.wx,
+                    y: createMenu.wy,
+                  })
                 }
               >
                 <Icon name="image" size={16} />
                 图片生成
-                <span className="ml-auto text-[11px] text-[var(--dim)]">未晞画一张</span>
+                <span className="ml-auto text-[11px] text-[var(--dim)]">写词再画</span>
               </button>
               <button
                 type="button"
