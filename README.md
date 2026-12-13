@@ -1,147 +1,58 @@
 # Ranmiki-canvas · 星空画布
 
-> 一张只属于彼此的创作画布：参考图、锁定项、提示词、生成结果、废图、定稿全部变成节点连成血缘链；
+> 一张无限画布，把 AI 创作的全部过程摊开：参考图、锁定项、提示词、生成结果、废图、定稿，
+> 全部变成节点，用连线记下谁参考了谁、谁生成了谁。
 > 数据全在本机，零账号、零云同步。
 
-Windows 桌面 App（Tauri 2 + React + SQLite）。界面与「Muse 空间版」**逐字节同款**，
-不是"风格相近"，是同一份源码换数据层。
+Windows 桌面 App（Tauri 2 + React + SQLite）。为角色一致性创作而生：
+先把角色设定集导入成模板板，之后每一张新图都从基准图出发、带着锁定清单生成，
+血缘链一目了然，崩了就回原图重来，不在废图上修修补补。
 
----
+## 功能
 
-## 当前进度
+- **无限画布**：DOM 节点 + SVG 连线，滚轮缩放、空格平移、框选多选、小地图、搜索
+- **节点血缘**：图片 / 文本 / 生成节点，参考关系连线；定稿与废图有明确标记
+- **多画布**：新建 / 切换 / 重命名 / 删除，模板板一键导入（设定集压缩包 → 分组 + 锁定清单 + 连线）
+- **资产库**：导入、标签、搜索，拖到画布复制成图片节点
+- **TapNow 式操作**：卡片加号引用生成、拖线到空白建下游草稿节点、参考图槽位化（图1/图2 编号指代）、整组执行
+- **一致性清单**：生成前对照锁定项，定稿前逐项核对
 
-| 卡 | 内容 | 状态 |
-|---|---|---|
-| P000 | UI 同款移植（逐字搬运 `App.tsx` / `ChatDrawer.tsx` / `theme.css`） | ✅ 已验收 |
-| P001 | 工程骨架：Tauri 2 / 窗口 / 托盘 / 单实例 / NSIS 打包 | ✅ 已验收 |
-| P002 | Rust 数据层：SQLite 六表 / 迁移框架 / 媒体目录 / 缩略图 / 备份 zip | ✅ 已验收 |
-| P003 | 画布引擎 + 前端 `api.ts` 切真实 `invoke` | ✅ 已验收 |
-| P004 | 节点系统 + 媒体 GC（回收站式延迟删除） | ✅ 已验收（拖放/粘贴/视频返工后复验） |
-| P005 | 模板板导入：设定集压缩包 → S1–S12 板 + 锁定清单 + 血缘连线（[记录](docs/P005-模板板导入记录.md)） | ✅ 已验收 |
-| P005B | 多画布：新建 / 切换 / 重命名 / 删除（[记录](docs/P005B-多画布记录.md)） | ✅ 已验收 |
-| P006 | 对话抽屉接 DeepSeek 文本通道（[记录](docs/P006-对话通道记录.md)） | ✅ 已验收 |
-| P007 | 生图通道：本机 ComfyUI（Krea 2）+ 任务队列/状态机 + 结果落节点 + 系统通知 + 重试（[技术卡](docs/P007-生图通道技术卡.md) / [探针](docs/P007-探针记录.md) / [记录](docs/P007-实施记录-1.md)） | ✅ 已验收 |
-| P007B | 豆包（火山方舟）生图通道（[记录](docs/P007B-豆包通道记录.md)） | ✅ 实测通过（纯文本 + 多图参考）；组图受模型限制、参考图上限未测 |
-| P008 | 一致性清单定稿纪律 + 设置页 + 用量统计 | ✅ 已验收 |
-| P009 | 画布 MCP server：让豆包/Antigravity/Claude 直接读写画布（[记录](docs/P009-画布MCP记录.md)） | ✅ 已验收 |
-| P009b | MCP 加图片节点 `add_image_node`（[交接](docs/交接-豆包-MCP图片节点.md) / [实现说明](docs/P009b-交接-豆包实现说明.md)） | ✅ 已验收 |
-| P009c | 下载原图改用系统保存框 | ✅ 已验收 |
-| P012a | 左侧边栏（240px，默认展开、可收起、状态存 `settings.json`）+ 删掉顶部栏，元素全部搬进侧边栏（[记录](docs/P012a-侧边栏记录.md) / [技术卡](docs/P012-侧边栏与资产库技术卡.md)） | ✅ 已验收 |
-| P012b | 资产库：迁移 v3 `assets` 表 + 侧边栏网格 + 导入/改名/标签/删除/搜索 + 拖到画布**复制**成图片节点（[记录](docs/P012b-资产库记录.md)） | ✅ 已验收 |
-| P012c | 卡片加号生成：卡片右侧**点一下**＝引用它生成（拖＝连线），新卡片长在右边 + 「生成自」连线 + 结果落原位（[记录](docs/P012c-卡片加号生成记录.md)） | ✅ 已验收 |
-| P012d | 按住空格松手快捷输入：画布底部弹输入条，选中节点自动当参考；空格+拖动仍是平移（[记录](docs/P012d-空格快捷输入记录.md)） | ✅ 已验收 |
-| P013 | 界面自刷新：MCP / 后台任务写完数据库，画布自己刷新（不用切板）（[记录](docs/P013-界面自刷新记录.md)） | ✅ 已验收 |
-| P014 | 豆包客户端通道：CDP 驱动本机豆包电脑版出图，用会员权益/免费额度，支持参考图（[记录](docs/P014-豆包客户端通道记录.md)） | ✅ 已验收 |
-| P015 | 对照 TapNow 改交互：①从资产库选参考图（`asset:` 参考、蓝色 chip、不建悬空边）②风格快捷标签 ③AI 帮写提示词 ④空状态引导（[记录](docs/P015-对照TapNow改交互记录.md)） | ✅ 已验收 |
-| P016B | 按 TapNow 改进清单落地：批次 1 = ①参考图槽位化 +「图1/图2」编号指代 ②生成后保留写词条 + 清空重来；批次 2 = ③从节点手柄拖到空白处建下游节点 ④双击空白分组菜单；批次 3 = ⑤定稿/废图快捷键 ⑥节点内嵌写词条；批次 4 = ⑦整组执行；批次 5 = ⑧生成中节点动效 ⑨参数分组面板 + 11 档比例；批次 6 = ⑩通道费用标签；批次 7 = ⑪组存模板 + 模板库（迁移 v4）；批次 8 = ⑫通道可用性探测 ⑬悬停工具条补编辑 ⑭资产分类（迁移 v5）⑮搜索按类型筛 + 搜提示词 ⑯交给外部 Agent（[清单](docs/P016B-TapNow改进清单.md)） | ✅ 批次 1–8 完成（2026-12-13 验收） |
-| P017 | 草稿生成节点（照 TapNow 录屏）：拖线到空白先立一个**空的生成节点**、连线即参考、写词才开画（[记录](docs/P016B-TapNow改进清单.md)） | ✅ 已验收 |
-| P018 | 多选一次拖出多根线：选中几张图，从一张的手柄拖出去 = 几张一起连到新节点上（[记录](docs/P016B-TapNow改进清单.md)） | ✅ 已验收 |
-| P019 | 加号收敛：多选时选中的节点不再各挂工具条/加号，只在选区右侧给一个（点=引用菜单，拖=一起连出去）；顺手合并三套重复菜单（[记录](docs/P016B-TapNow改进清单.md)） | ✅ 已验收 |
-| P020 | 收尾：结果落任务卡右侧 +40（不再压住草稿节点）+ 多选拖线的悬停误判（[记录](docs/P016B-TapNow改进清单.md)） | ✅ 已验收 |
-| P021 | 豆包客户端取图加固：URL 按稳定 id 累积留最新签名、下载失败回页面 fetch 兜底 + 图片校验、缩略图失败不再让整张图作废（[记录](docs/P016B-TapNow改进清单.md)） | ✅ 已验收 |
-| P022 | 视觉收敛（对着 TapNow 截图）：修「没选中时工具条全亮」的回归、标题条淡化、分组按钮收进 hover、组框/连线/标签调轻、删空组说明（[记录](docs/P016B-TapNow改进清单.md)） | ✅ 已验收 |
+## AI 通道
 
-> 全部技术卡的验收明细见 [P005-P009-验收清单.md](docs/P005-P009-验收清单.md)
-> （2026-12-12 逐卡人工验收，全部通过）。Windows 实测数据见 [Windows实测-2026-12-12.md](docs/Windows实测-2026-12-12.md)。
+- **对话**：DeepSeek 文本通道（画布内对话抽屉，文本节点可 `@` 引用上游）
+- **生图**：本机 ComfyUI、豆包（火山方舟）API、豆包电脑版客户端（CDP 驱动，用会员权益/免费额度）
+- **画布 MCP server**：让外部 Agent（Claude / 豆包 / Antigravity 等）直接读写画布节点
 
-详细记录在 [`docs/`](docs/)。
+各通道的 API Key 只存在本机，用 Windows DPAPI 加密，不进仓库、不上云。
 
----
+## 技术栈
 
-## 技术栈（已锁定，勿更换）
+- **壳**：Tauri 2（Rust + WebView2），NSIS 打包，单实例 + 系统托盘
+- **前端**：React 19 + TypeScript + Vite + Tailwind CSS 4 + TanStack Query
+- **画布**：自研（DOM 节点 + SVG 连线），不依赖第三方画布库
+- **数据**：SQLite（rusqlite bundled）+ 文件目录存媒体，原图不进库；备份为 zip（库 + media + manifest）
 
-- **壳**：Tauri 2.13（Rust 1.100 / MSVC）+ WebView2
-- **前端**：React 19.2.5 + TypeScript 5.6.3 + Vite 7 + Tailwind CSS 4.1.13 + TanStack Query 5.100.10
-- **画布**：自研（DOM 节点 + SVG 连线）—— **禁止引入 tldraw**（许可证问题）
-- **数据**：SQLite（rusqlite `bundled`，六表）+ 文件目录存媒体，原图不进库
-- **备份**：zip（库 + media + manifest）
+## 从源码构建
 
----
+前置：Node.js、Rust（MSVC 工具链）、WebView2 运行时（Windows 10/11 一般自带）。
 
-## 快速开始
-
-```bash
-npm install                 # 依赖（esbuild / tailwind oxide 需要 approve install scripts）
-npm run dev                 # 纯前端 Vite（无 Tauri，数据层会失败）
-npm run desktop             # Tauri dev（真正能跑数据层）
-npm run typecheck           # tsc --noEmit
-npm run package             # 打包 NSIS 安装包 → src-tauri/target/release/bundle/nsis/
+```powershell
+npm install
+npm run desktop   # 开发模式（tauri dev）
+npm run package   # 打包 NSIS 安装包（tauri build）
 ```
 
-Rust 侧测试：
+## 数据与隐私
 
-```bash
-cd src-tauri
-cargo test --test data_layer        # 34 个：数据层 / GC / 模板板 / 多画布 / DeepSeek 文本 / 组模板 / 资产分类 / 草稿节点 / 结果落位 / 豆包取图
-```
+- 所有画布数据、图片、设置都存在本机应用数据目录，不联网同步
+- API Key 经 DPAPI 加密后存本地，只有当前 Windows 用户能解开
+- 联网只发生在你主动调用 AI 通道时，请求直达对应服务商
 
-> **环境坑**：`cargo` 不在当前 shell 的 PATH 里时，先
-> `$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"`（rustup 只写了用户级 PATH，老终端看不到）。
+## 开发记录
 
-> **测试二进制位置奇怪**：`cargo test` 的产物在
-> `src-tauri/target/debug/build/star-canvas/<hash>/out/data_layer-*.exe`（build script 的 out 目录），
-> 不在常规的 `debug/deps/`。
-
----
-
-## 目录结构
-
-```
-src/
-  App.tsx           画布本体（5636 行，空间版源码逐字移植，除 import 与 FIELDS 外未改）
-  ChatDrawer.tsx    对话抽屉（空间版源码移植）
-  theme.css         设计令牌（逐字）
-  api.ts            数据层接口 + Tauri invoke 实现（22 个方法，形状与空间版一致）
-  presets.ts        S1–S12 素材映射（素材不随包，运行时回填）
-  lib/compat.tsx    OneScreen / bytesToBase64 的本地等价实现
-  lib/fields.ts     actionFields 宏的等价常量
-  lib/mockBackend.ts P000 期的内存 mock（已不启用，留作参考）
-src-tauri/
-  src/db.rs         六表 schema + 迁移 + CRUD + 语义操作
-  src/media.rs      媒体目录 / 缩略图 / 回收站
-  src/gc.rs         删节点与撤销时的媒体回收
-  src/backup.rs     备份 zip 导入导出 + 留底
-  src/preset.rs     设定集 zip → S1–S12 模板板（P005）
-  src/secrets.rs    DeepSeek 密钥落盘加密（P006，明文不进前端）
-  src/chat.rs       对话模式的 DeepSeek 文本请求（P006）
-  src/lib.rs        窗口/托盘/单实例 + invoke 命令
-  tests/data_layer.rs
-docs/               每张卡的记录 + 源码通读笔记
-scripts/            截图 / 验收 / 造数据脚本
-shots/              历次验收截图
-```
-
----
-
-## 铁律（改动前必须看）
-
-1. **UI 同款**：`App.tsx` / `ChatDrawer.tsx` / `theme.css` 的 JSX、className、内联样式、图标路径、设计令牌
-   **逐字保留**。允许的差异只有三处：原生窗口框、Windows 字体落点、桌面专属交互只增不改位。
-   任何视觉改动先报批。
-2. **素材不随包**：S1–S12 不在仓库、不进安装包。`vite.config.ts` 里 `publicDir: command === "serve" ? "public" : false`
-   就是干这个的 —— 别改回去，否则安装包会从 2MB 涨到 26MB。
-3. **不用假进度**：没有真实通道就不许显示「生成中 / 已通知未晞」。任务状态必须是真实的。
-   `send_message` 的 `wakeState` 恒为 `queued`。
-4. **密钥不进前端**：API Key 用 DPAPI 加密存 Rust 侧，永不进 JS 明文、永不进日志、永不提交。
-5. **每张卡验收通过才进下一张**，范围外的新想法记进 ROADMAP，不插队。
-
----
-
-## 已知问题 / 待办
-
-- 空画布上的「恢复预置设定集」会打开系统文件框，导入到**当前这块画布**。这块板如果已经有节点、连线或分组，导入会把它们换掉；对话消息和任务记录保留。新建画布选「摆上 S1–S12」用同一文件框，写入的是新板。
-- 备份留底目录留最近 3 份；媒体 GC 用回收站延迟 7 天。
-
----
-
-## 给接手开发的 AI
-
-1. **先读** [`docs/源码通读笔记.md`](docs/源码通读笔记.md) —— 里面有 `App.tsx` 的完整结构地图、
-   16 个写死数值、7 种手势、快捷键全表，以及两条方法论教训（别用 grep 代替通读、别用单点观察判断阻塞）。
-2. **再看**最近一张卡的 `docs/P00X-*记录.md`，了解当前状态与遗留。
-3. 改 UI 前先确认不违反「铁律 1」；改数据层前先跑 `cargo test --test data_layer`。
-4. 验收统一用 `scripts/shot-attach.mjs`（WebView2 CDP 截图，不受窗口遮挡影响）。
+每张功能卡的技术方案与验收记录都在 [`docs/`](docs/)，从 P000 到 P022，
+是这个项目真实的开发过程，留作参考。
 
 ## License
 
-MIT
+[MIT](LICENSE)
