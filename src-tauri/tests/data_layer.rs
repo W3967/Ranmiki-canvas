@@ -2205,3 +2205,42 @@ fn task_draft_takes_incoming_edges_as_reference_order() {
     }
 }
 
+// --- P020：结果落位 ---------------------------------------------------------
+
+/// 结果落在任务卡**右侧 +40**，不压在任务卡上（草稿生成节点是用户自己摆的）。
+#[test]
+fn result_lands_right_of_task_card_not_on_it() {
+    let dir = tmp_dir("result-anchor");
+    let database = Db::open(&dir).unwrap();
+    let board_id = "board-result";
+    {
+        let conn = database.lock();
+        db::create_board(&conn, board_id, "结果板", 1).unwrap();
+        let mut card = sample_node(board_id, "card", "生成节点");
+        card.x = 300.0;
+        card.y = 200.0;
+        card.w = 240.0;
+        db::upsert_node(&conn, &card).unwrap();
+    }
+    let task = GenTask {
+        id: "t1".into(),
+        board_id: board_id.into(),
+        task_node_id: Some("card".into()),
+        status: "pending".into(),
+        wake_state: "queued".into(),
+        media_type: "image".into(),
+        ratio: Some("1:1".into()),
+        duration_tier: None,
+        count: 1,
+        ref_node_ids: vec![],
+        result_node_ids: vec![],
+        error: None,
+        provider: Some("comfy".into()),
+        created_at: 1,
+        updated_at: 1,
+    };
+    let (x, y, _z) = ranmiki_canvas_lib::queue::result_anchor(&database, board_id, &task);
+    assert_eq!(x, 300.0 + 240.0 + 40.0, "结果该落在任务卡右侧 +40");
+    assert_eq!(y, 200.0, "纵向对齐任务卡");
+}
+

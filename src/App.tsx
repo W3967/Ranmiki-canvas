@@ -3139,12 +3139,17 @@ export function App() {
   }, []);
 
   const visibleAtWorld = useCallback(
-    (wx: number, wy: number, excludeId?: string) => {
+    (wx: number, wy: number, exclude?: string | readonly string[]) => {
+      // P020：多选拖线时要排除**所有**源节点，不然指针扫过其中一张就被当成连接目标
+      const skip =
+        exclude === undefined
+          ? null
+          : new Set(typeof exclude === "string" ? [exclude] : exclude);
       const sorted = [...visibleNodes].sort((a, b) => b.z - a.z);
       return (
         sorted.find(
           (n) =>
-            n.id !== excludeId &&
+            (!skip || !skip.has(n.id)) &&
             wx >= n.x &&
             wx <= n.x + n.w &&
             wy >= n.y &&
@@ -3625,7 +3630,7 @@ export function App() {
       if (!gesture.moved && Math.hypot(pos.x - gesture.startX, pos.y - gesture.startY) > 4) {
         gesture.moved = true;
       }
-      const hover = visibleAtWorld(world.x, world.y, gesture.fromId);
+      const hover = visibleAtWorld(world.x, world.y, gesture.fromIds);
       setConnectDrag({
         fromIds: gesture.fromIds,
         wx: world.x,
@@ -3827,7 +3832,7 @@ export function App() {
       }
     } else if (gesture.mode === "connect") {
       const world = toWorld(pos.x, pos.y);
-      const target = visibleAtWorld(world.x, world.y, gesture.fromId);
+      const target = visibleAtWorld(world.x, world.y, gesture.fromIds);
       setConnectDrag(null);
       // P012c：没拖动 = 点了加号 → 弹「引用该节点生成」；拖了 = 照旧连线。
       if (!gesture.moved) {

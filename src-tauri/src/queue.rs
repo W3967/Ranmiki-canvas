@@ -137,20 +137,21 @@ fn next_result_position(db: &Db, board_id: &str) -> (f64, f64, i64) {
 
 /// 结果节点落在哪。
 ///
-/// P012c 起，从卡片加号发起的任务节点落在**发起卡片右侧 +80**（不在原点），
-/// 结果就落在那张任务卡的位置 —— 「新卡片从旁边长出来」才成立。
+/// P012c 起，从卡片加号发起的任务节点落在**发起卡片右侧 +80**（不在原点）。
+/// P020 起结果落在**任务卡右侧 +40**，不再压住任务卡本身 —— 草稿生成节点是用户自己
+/// 摆在那儿的，被结果盖住、底下还压一张空卡很别扭；任务卡留着正好能看见当时的提示词。
 /// 对话抽屉发起的任务节点仍在原点（历史行为），退回「生成结果」区。
-fn result_anchor(db: &Db, board_id: &str, task: &crate::db::GenTask) -> (f64, f64, i64) {
-    let anchor: Option<(f64, f64)> = {
+pub fn result_anchor(db: &Db, board_id: &str, task: &crate::db::GenTask) -> (f64, f64, i64) {
+    let anchor: Option<(f64, f64, f64)> = {
         let conn = db.lock();
         task.task_node_id
             .as_deref()
             .and_then(|id| db::get_node(&conn, board_id, id).ok().flatten())
             .filter(|n| n.x.abs() > 0.5 || n.y.abs() > 0.5)
-            .map(|n| (n.x, n.y))
+            .map(|n| (n.x, n.y, n.w))
     };
     match anchor {
-        Some((x, y)) => {
+        Some((x, y, w)) => {
             let max_z: i64 = {
                 let conn = db.lock();
                 conn.query_row(
@@ -160,7 +161,7 @@ fn result_anchor(db: &Db, board_id: &str, task: &crate::db::GenTask) -> (f64, f6
                 )
                 .unwrap_or(0)
             };
-            (x, y, max_z)
+            (x + w + 40.0, y, max_z)
         }
         None => next_result_position(db, board_id),
     }
