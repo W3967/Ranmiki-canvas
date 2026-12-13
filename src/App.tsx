@@ -308,9 +308,10 @@ const NodeView = memo(function NodeView({
       : node.status === "baseline"
         ? "rgba(242,197,114,0.65)"
         : "var(--border)";
-  // P019：多选时节点上不再各挂一套工具条 / 加号 —— 选区右侧有一个整体的加号，
-  // 干净得多，也和 TapNow 一样。只有「hover 一个没被选中的节点」时才露出它自己的。
-  const soloChrome = selectedCount <= 1 || (!selected && hovered);
+  // P022：多选时节点上不再各挂一套工具条 / 加号 —— 选区右侧有一个整体的加号。
+  // 注意**没有选中时不能全亮**（`selectedCount <= 1` 会把 0 也算进去，曾经就是这样满屏按钮）。
+  const soloChrome =
+    selectedCount > 1 ? !selected && hovered : hovered || selected;
   const showChrome = inViewport && soloChrome;
 
   const hoverButton =
@@ -472,12 +473,18 @@ const NodeView = memo(function NodeView({
                 {status.label}
               </span>
             )}
+            {/* P022：标题条压暗压淡 —— 参照 TapNow 的「图上淡字」，
+                图还是主角，名字退到背景里。高度不变（布局、比例都不动）。 */}
             <div
               className="flex items-center gap-2 px-3"
-              style={{ height: TITLE_STRIP, background: "var(--surface)" }}
+              style={{
+                height: TITLE_STRIP,
+                background:
+                  "linear-gradient(to bottom, rgba(6,12,22,0), rgba(6,12,22,0.55))",
+              }}
             >
               <span
-                className="min-w-0 flex-1 truncate text-[13px] text-[var(--text)]"
+                className="min-w-0 flex-1 truncate text-[11px] text-[var(--dim)]"
                 style={{ fontFamily: "var(--font-display)", letterSpacing: "0.02em" }}
               >
                 {node.title}
@@ -825,7 +832,8 @@ function edgeGeometry(
     overlapX > Math.min(a.w, b.w) * 0.4 &&
     (b.y >= a.y + a.h - 24 || a.y >= b.y + b.h - 24) &&
     Math.abs(b.x + b.w / 2 - (a.x + a.w / 2)) < Math.abs(b.y + b.h / 2 - (a.y + a.h / 2));
-  const arrowLen = clamp(13 / scale, 9, 42);
+  // P022：箭头也收小一点，配合细线 —— 箭头太大会让整张画布看着"到处都是箭头"
+  const arrowLen = clamp(10 / scale, 7, 34);
   const arrowHalf = arrowLen * 0.42;
   if (vertical) {
     const down = b.y + b.h / 2 >= a.y + a.h / 2;
@@ -4633,21 +4641,15 @@ export function App() {
                     height: group.h,
                     transform: `translate(${group.x}px, ${group.y}px)`,
                     borderRadius: 20,
-                    border: `1.5px solid ${group.color}59`,
-                    background: `${group.color}14`,
+                    // P022：组框退到很淡 —— 它只是「这是一组」的暗示，不该抢图
+                    border: `1px solid ${group.color}2e`,
+                    background: `${group.color}0a`,
                     pointerEvents: "none",
                     zIndex: 0,
                   }}
                 >
-                  {memberCount === 0 && (
-                    <div
-                      className="absolute inset-x-6 top-1/2 -translate-y-1/2 text-center text-[15px] leading-relaxed text-[var(--dim)]"
-                      style={{ fontFamily: "var(--font-display)" }}
-                    >
-                      新图从基准节点往右长,落在这里
-                      <div className="mt-1 text-[13px]">选中节点点右侧 +,或把图片拖进来</div>
-                    </div>
-                  )}
+                  {/* P022：空分组里原来常驻两行"新图从基准节点往右长…"的说明，
+                      属于解释系统行为的废话，删掉。组里有几个节点看 pill 上的数字就行。 */}
                 </div>
               );
             })}
@@ -4677,7 +4679,8 @@ export function App() {
                   from.status === "discarded" ||
                   to.status === "discarded";
                 const color = isSelected || connected ? "#f2c572" : "#9b8cf2";
-                const opacity = isSelected ? 1 : dimmed ? 0.16 : connected ? 0.95 : 0.6;
+                // P022：连线调细调淡 —— 之前 2.2px 的紫色粗线满屏抢视线（TapNow 是极细的淡线）
+                const opacity = isSelected ? 1 : dimmed ? 0.12 : connected ? 0.9 : 0.34;
                 return (
                   <g key={edge.id} opacity={opacity}>
                     <path
@@ -4692,14 +4695,14 @@ export function App() {
                       d={geom.path}
                       fill="none"
                       stroke={color}
-                      strokeWidth={clamp((isSelected ? 3 : 2.2) / scale, 1.4, 7)}
+                      strokeWidth={clamp((isSelected ? 2.6 : 1.4) / scale, 1, 6)}
                       style={{ pointerEvents: "none" }}
                     />
                     <polygon points={geom.arrow} fill={color} style={{ pointerEvents: "none" }} />
                     <circle
                       cx={geom.sourceX}
                       cy={geom.sourceY}
-                      r={clamp(3.4 / scale, 2.2, 10)}
+                      r={clamp(2.6 / scale, 1.6, 8)}
                       fill={color}
                       style={{ pointerEvents: "none" }}
                     />
@@ -4780,7 +4783,7 @@ export function App() {
                     data-group-title={group.id}
                     role="button"
                     aria-label={`分组「${group.title}」,拖动整组移动`}
-                    className="absolute left-0 top-0 flex items-center gap-2 whitespace-nowrap rounded-full py-1 pl-3 pr-1.5 shadow-lg"
+                    className="group absolute left-0 top-0 flex items-center gap-2 whitespace-nowrap rounded-full py-1 pl-3 pr-1.5 shadow-lg"
                     style={{
                       background: "rgba(10,18,38,0.82)",
                       border: `1px solid ${group.color}66`,
@@ -4806,7 +4809,9 @@ export function App() {
                       {group.title}
                     </span>
                     <span className="shrink-0 text-[11px] text-[var(--dim)]">{memberCount}</span>
-                    <span data-canvas-ui className="flex shrink-0 items-center">
+                    {/* P022：组上的四个动作平时收起来 —— 一屏五六个分组各挂四个按钮太吵，
+                        hover 组标题才出来（和 TapNow 一样克制） */}
+                    <span data-canvas-ui className="hidden shrink-0 items-center group-hover:flex">
                       {/* P016B P1-1：整组执行 —— 把组里跑完的任务重新排队（最小可用的工作流） */}
                       <button
                         type="button"
@@ -4883,14 +4888,21 @@ export function App() {
                   type="button"
                   data-edge-id={edge.id}
                   aria-label={`连线:${fromNode?.title ?? ""} 到 ${toNode?.title ?? ""},关系 ${edge.label}`}
-                  className="absolute whitespace-nowrap rounded-full px-2.5 py-1 text-xs leading-none"
+                  className="absolute whitespace-nowrap rounded-full px-2 py-1 text-[11px] leading-none"
                   style={{
                     left: geom.midX,
                     top: geom.midY,
                     transform: "translate(-50%, -50%) scale(var(--inv-scale, 1))",
-                    background: "rgba(10,18,38,0.88)",
+                    // P022：平时只是极淡的两个小字，选中这条线 / 它的节点被选中时才亮成胶囊
+                    background:
+                      isSelected || connected ? "rgba(10,18,38,0.88)" : "transparent",
                     color: isSelected || connected ? "#f2c572" : "#c9bdf7",
-                    border: `1px solid ${isSelected || connected ? "rgba(242,197,114,0.7)" : "rgba(155,140,242,0.45)"}`,
+                    border: `1px solid ${
+                      isSelected || connected
+                        ? "rgba(242,197,114,0.7)"
+                        : "transparent"
+                    }`,
+                    opacity: isSelected || connected ? 1 : 0.38,
                     minHeight: 0,
                     cursor: "pointer",
                     zIndex: 950,
