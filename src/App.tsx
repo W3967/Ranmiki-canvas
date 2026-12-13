@@ -2741,6 +2741,7 @@ export function App() {
         else if (chatOpen && !contextMenu && !addMenu) setChatOpen(false);
         else if (contextMenu) setContextMenu(null);
         else if (addMenu) setAddMenu(null);
+        else if (createMenu) setCreateMenu(null);
         else if (plusMenuOpen) setPlusMenuOpen(false);
         else if (quickGen) setQuickGen(null);
         else if (searchOpen) setSearchOpen(false);
@@ -2851,6 +2852,7 @@ export function App() {
         chatOpen ||
         settingsOpen ||
         boardDialog ||
+        createMenu ||
         composerOpen
       ) {
         return;
@@ -2881,6 +2883,7 @@ export function App() {
     boardDialog,
     contextMenu,
     addMenu,
+    createMenu,
     plusMenuOpen,
     quickGen,
     composerOpen,
