@@ -41,6 +41,7 @@ import { PRESET_ASSETS } from "./presets";
 import { SettingsPanel } from "./SettingsPanel";
 import { Sidebar } from "./Sidebar";
 import { QuickComposer, type QuickComposerChannel } from "./QuickComposer";
+import { InlineComposer } from "./InlineComposer";
 import { ASSET_DRAG_TYPE } from "./lib/assetDrag";
 import { listen } from "@tauri-apps/api/event";
 import { save } from "@tauri-apps/plugin-dialog";
@@ -1349,6 +1350,10 @@ export function App() {
     wx: number;
     wy: number;
   } | null>(null);
+  // P016B P1-2：选中节点后，节点正下方浮出的轻量写词条（只放一个节点 id）
+  const [inlineComposer, setInlineComposer] = useState<string | null>(null);
+  // 单击后延一小会儿再弹 —— 得先让双击有机会取消它，否则双击打开大图时会闪一下
+  const inlineTimerRef = useRef<number | undefined>(undefined);
   // P012d：按住空格松手弹出的快捷输入（空格+拖动仍然是平移）
   // 只存「开没开」，参考图不存快照 —— 跟着当前选中实时变，换选中的卡片时缩略图跟着换。
   const [composerOpen, setComposerOpen] = useState(false);
@@ -2096,6 +2101,52 @@ export function App() {
     ],
   );
 
+  // P016B P1-4：选中后一键标定稿 / 废图（右键菜单和选中工具条早就有四态，这里补键盘）。
+  // 定稿纪律和单节点一致：清单 8 项没全过不标，转到 setNodeStatus 原来的提示上。
+  const markSelected = useCallback(
+    (status: "final" | "discarded") => {
+      const targets = selectedNodes.filter(
+        (node) => node.status !== status && !node.locked,
+      );
+      if (targets.length === 0) {
+        showNotice(
+          status === "final" ? "选中的都已经定稿了" : "选中的都已经标过废图",
+        );
+        return;
+      }
+      if (status === "final") {
+        const blocked = targets.find(
+          (node) =>
+            CHECKLIST_ITEMS.filter((item) => node.checklist?.[item] === "pass")
+              .length < CHECKLIST_ITEMS.length,
+        );
+        if (blocked) {
+          // 复用单节点路径的提示（「不能标定稿：清单 x/8…」）并打开清单
+          setNodeStatus(blocked, status);
+          return;
+        }
+      }
+      pushHistory();
+      for (const node of targets) {
+        patchNodeOptimistic(node.id, { status });
+        updateNodeMutation.mutate({ id: node.id, status });
+      }
+      showNotice(
+        status === "final"
+          ? `已定稿 ${targets.length} 张`
+          : `已标废图 ${targets.length} 张（Ctrl+Z 撤销）`,
+      );
+    },
+    [
+      selectedNodes,
+      showNotice,
+      pushHistory,
+      patchNodeOptimistic,
+      updateNodeMutation,
+      setNodeStatus,
+    ],
+  );
+
   const setNodeLocked = useCallback(
     (node: CanvasNode, locked: boolean) => {
       pushHistory();
@@ -2642,6 +2693,40 @@ export function App() {
     }
   };
 
+  // P016B P1-2：节点内嵌写词条提交 —— 以这个节点为参考重画，任务卡长在它右边。
+  // 和卡片加号生成同一套链路，只是提示词来自节点下方那一条输入。
+  const submitInline = async (nodeId: string, text: string) => {
+    const boardId = boardIdRef.current;
+    const node = nodeById.get(nodeId);
+    setInlineComposer(null);
+    const body = text.trim();
+    if (!boardId || !node || !body) return;
+    try {
+      pushHistory();
+      await api.sendMessage({
+        boardId,
+        body,
+        refNodeIds: [nodeId],
+        mode: "image",
+        // 沿用这张图当时用的比例，重画才不会突然变形
+        ratio: node.ratio ?? "1:1",
+        count: 1,
+        durationTier: "medium",
+        wake: true,
+        channel: quickChannel,
+        anchorNodeId: nodeId,
+      });
+      await invalidateBoard(boardId);
+      await invalidateConversation(boardId);
+      showNotice("已按这句重画,新任务卡在它右边");
+    } catch (error) {
+      showNotice(
+        `没发起生成:${error instanceof Error ? error.message : String(error)}`,
+        "error",
+      );
+    }
+  };
+
   // P012d：快捷输入条提交。走和对话抽屉同一条链路（api.sendMessage），
   // 所以对话记录、任务状态、结果落位全都复用，不另起一套。
   const submitComposer = async (text: string) => {
@@ -2738,6 +2823,10 @@ export function App() {
       if (event.key === "Escape") {
         // P012d：快捷输入条开着时，Esc 先关它
         if (composerOpen) setComposerOpen(false);
+        else if (inlineComposer) {
+          setInlineComposer(null);
+          cancelInlineComposer();
+        }
         else if (chatOpen && !contextMenu && !addMenu) setChatOpen(false);
         else if (contextMenu) setContextMenu(null);
         else if (addMenu) setAddMenu(null);
@@ -2782,6 +2871,17 @@ export function App() {
           pasteCountRef.current = 0;
           showNotice(`已复制 ${selectedIds.length} 个节点,Ctrl+V 粘贴`);
         }
+        return;
+      }
+      if (mod && event.key === "Enter") {
+        event.preventDefault();
+        markSelected("final");
+        return;
+      }
+      // 标记 NG → 废图。用 Ctrl+Delete / Ctrl+Backspace，避开普通删除键。
+      if (mod && (event.key === "Delete" || event.key === "Backspace")) {
+        event.preventDefault();
+        markSelected("discarded");
         return;
       }
       if (mod) return;
@@ -2868,6 +2968,9 @@ export function App() {
         return;
       }
       // 只标记「打开」；参考图由当前选中实时派生，换选卡片时缩略图会跟着换
+      // P016B P1-2：底部输入条要出来，先把节点下方那条收掉，免得两个输入框同时开着
+      setInlineComposer(null);
+      cancelInlineComposer();
       setComposerOpen(true);
       setHintVisible(false);
     };
@@ -2887,6 +2990,7 @@ export function App() {
     plusMenuOpen,
     quickGen,
     composerOpen,
+    inlineComposer,
     searchOpen,
     galleryStackId,
     lightbox,
@@ -2895,6 +2999,7 @@ export function App() {
     helpOpen,
     selectedIds,
     selectedEdgeId,
+    markSelected,
     undo,
     redo,
     showNotice,
@@ -3087,6 +3192,10 @@ export function App() {
     if (nodeEl?.dataset.nodeId && !panButton) {
       const node = nodeById.get(nodeEl.dataset.nodeId);
       if (node) {
+        // P016B P1-2：按下节点就先收起写词条 —— 拖动时它跟着旧坐标走会晃，
+        // 松手若是单击会重新弹出来。点写词条内部不会走到这里（data-canvas-ui 已提前 return）。
+        setInlineComposer(null);
+        cancelInlineComposer();
         if (event.shiftKey && event.pointerType === "mouse") {
           setSelectedIds((prev) =>
             prev.includes(node.id) ? prev.filter((id) => id !== node.id) : [...prev, node.id],
@@ -3390,6 +3499,19 @@ export function App() {
     }
   };
 
+  // P016B P1-2：单击节点 → 稍后在节点下方弹出写词条。
+  // 延迟要大于双击判定窗口（380ms），否则双击打开大图时会先闪一下写词条。
+  const cancelInlineComposer = () => {
+    window.clearTimeout(inlineTimerRef.current);
+    inlineTimerRef.current = undefined;
+  };
+  const scheduleInlineComposer = (nodeId: string) => {
+    cancelInlineComposer();
+    // 换到别的节点时，先把上一条收掉，别让它挂 0.4 秒
+    setInlineComposer((prev) => (prev === nodeId ? prev : null));
+    inlineTimerRef.current = window.setTimeout(() => setInlineComposer(nodeId), 420);
+  };
+
   const handleEmptyClick = (pos: { x: number; y: number }) => {
     const now = Date.now();
     const last = lastEmptyTapRef.current;
@@ -3402,6 +3524,8 @@ export function App() {
     lastEmptyTapRef.current = { time: now, x: pos.x, y: pos.y };
     setSelectedIds([]);
     setSelectedEdgeId(null);
+    setInlineComposer(null);
+    cancelInlineComposer();
   };
 
   const onPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -3490,6 +3614,9 @@ export function App() {
           const last = lastTapRef.current;
           if (last && last.nodeId === node.id && now - last.time < 380) {
             lastTapRef.current = null;
+            // 双击打开大图/画廊，别让刚排上的写词条跟着闪出来
+            cancelInlineComposer();
+            setInlineComposer(null);
             if (node.stackId) setGalleryStackId(node.stackId);
             else openNode(node);
           } else {
@@ -3498,6 +3625,10 @@ export function App() {
             if (node.stackId && gesture.wasSelected && selectedIds.length === 1) {
               setGalleryStackId(node.stackId);
             }
+            // P016B P1-2：单击节点 → 节点下方浮出写词条。
+            // 锁定的不给改；多选状态下也不弹（那是在批量操作，不是要改哪一张）。
+            const singleSelection = !gesture.wasSelected || selectedIds.length === 1;
+            if (!node.locked && singleSelection) scheduleInlineComposer(node.id);
           }
         }
       }
@@ -3853,6 +3984,22 @@ export function App() {
   const openAddMenuAt = (sx: number, sy: number, wx: number, wy: number) =>
     setAddMenu({ sx, sy, wx, wy });
 
+  // P016B P1-2：节点下方写词条的位置 —— 跟着缩放走，宽度夹在 300–460，
+  // 贴边时往回收（左/上都不许出画布）。
+  const inlineTarget = inlineComposer ? nodeById.get(inlineComposer) : undefined;
+  const inlinePos =
+    inlineTarget && size.width > 0 && size.height > 0
+      ? (() => {
+          const anchor = toScreen(inlineTarget.x, inlineTarget.y + inlineTarget.h);
+          const width = clamp(inlineTarget.w * vp.scale, 300, 460);
+          return {
+            left: clamp(anchor.x, 8, Math.max(8, size.width - width - 8)),
+            top: clamp(anchor.y + 10, 8, Math.max(8, size.height - 96)),
+            width,
+          };
+        })()
+      : null;
+
   const continueFromSelection = (kind: "text" | "image") => {
     if (!selectionBBox) return;
     const atWorld = {
@@ -3987,6 +4134,8 @@ export function App() {
     setAddMenu(null);
     setPlusMenuOpen(false);
     setCreateMenu(null);
+    setInlineComposer(null);
+    cancelInlineComposer();
     setChecklistOpen(false);
     setConfirmDeleteKey(null);
     setEditor(null);
@@ -4815,6 +4964,27 @@ export function App() {
             onCancel={() => setComposerOpen(false)}
             onSubmit={(text) => void submitComposer(text)}
           />
+
+          {/* P016B P1-2：单击节点 → 节点下方浮出一条写词条（长对话仍走右侧抽屉） */}
+          {inlineTarget && inlinePos && (
+            <InlineComposer
+              left={inlinePos.left}
+              top={inlinePos.top}
+              width={inlinePos.width}
+              title={inlineTarget.title}
+              initial={inlineTarget.prompt ?? inlineTarget.body ?? ""}
+              busy={composerBusy}
+              onCancel={() => {
+                setInlineComposer(null);
+                cancelInlineComposer();
+              }}
+              onSubmit={(text) => void submitInline(inlineTarget.id, text)}
+              onOpenDrawer={() => {
+                setInlineComposer(null);
+                setChatOpen(true);
+              }}
+            />
+          )}
 
           {hintVisible && boardReady && !boardEmpty && selectedIds.length === 0 && (
             <div className="pointer-events-none absolute bottom-[68px] left-1/2 z-20 w-max max-w-[88%] -translate-x-1/2 rounded-2xl border border-[var(--border)] bg-[rgba(10,18,38,0.85)] px-4 py-2 text-center text-xs leading-relaxed text-[var(--dim)] backdrop-blur sm:bottom-3 sm:rounded-full">
@@ -6040,8 +6210,8 @@ export function App() {
             </div>
             <ul className="mt-4 space-y-2.5 text-sm leading-relaxed text-[#c9d4f5]">
               <li><b className="text-[var(--text)]">排布</b>:左边放基准与锁定,中间是设定差分,右边留生成结果,连线从左向右走。点顶部「整理画布」一键按这个分层排好(可撤销),不点不会动你摆好的位置。</li>
-              <li><b className="text-[var(--text)]">添加节点</b>:左侧工具栏顶部 +,或双击画布空白处在鼠标位置添加;图片也能直接拖进画布、复制后粘贴。</li>
-              <li><b className="text-[var(--text)]">从一个节点继续</b>:选中节点后点它右侧的 + 按钮,选文本或图片,新节点出现在右侧并自动连线;多选后点 +,新节点同时连接全部选中节点。</li>
+              <li><b className="text-[var(--text)]">添加节点</b>:左侧工具栏顶部 +,或双击画布空白处在鼠标位置添加(菜单分「节点」「资源」两组);图片也能直接拖进画布、复制后粘贴。</li>
+              <li><b className="text-[var(--text)]">从一个节点继续</b>:选中节点后点它右侧的 + 按钮选类型;或直接把右侧金色圆点拖到空白处松手 —— 菜单出现在松手的位置,选完新节点就落在那儿并自动连线;拖到别的节点上松手则是直接连线。单击节点时它下方还会浮出一条写词条,预填这张图当时的提示词,改一句就能重画。</li>
               <li><b className="text-[var(--text)]">多选</b>:选择工具下在空白处拖出选框,或 Shift 点选;选区上方工具栏可分组、堆叠、复制、批量下载原图、删除。手机上切到选择工具框选,长按代替右键。</li>
               <li><b className="text-[var(--text)]">分组与堆叠</b>:分组框拖标题栏整组移动,双击标题改名,框上按钮解散;堆叠把多张收成一叠,点角标展开画廊,可取消堆叠重新铺开。</li>
               <li><b className="text-[var(--text)]">节点操作</b>:悬停或选中节点有快捷工具栏(下载原图、全屏、复制、删除);右键/长按菜单还能标状态、锁定防误删、打颜色 Pin。拖节点右侧金色圆点到另一个节点手动连线。</li>
@@ -6063,6 +6233,8 @@ export function App() {
               <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-[13px] text-[#c9d4f5]">
                 <dt className="text-[var(--dim)]">Ctrl/⌘ + C / V</dt><dd>复制 / 粘贴节点(也可粘贴图片)</dd>
                 <dt className="text-[var(--dim)]">Delete</dt><dd>删除选中节点或连线</dd>
+                <dt className="text-[var(--dim)]">Ctrl/⌘ + Enter</dt><dd>把选中的标为定稿(清单 8 项要全过)</dd>
+                <dt className="text-[var(--dim)]">Ctrl/⌘ + Delete</dt><dd>把选中的标为废图</dd>
                 <dt className="text-[var(--dim)]">Ctrl/⌘ + Z</dt><dd>撤销</dd>
                 <dt className="text-[var(--dim)]">Ctrl/⌘ + Shift + Z</dt><dd>重做</dd>
                 <dt className="text-[var(--dim)]">Ctrl/⌘ + F</dt><dd>按名称/内容搜索并定位</dd>
