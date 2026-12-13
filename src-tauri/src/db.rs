@@ -156,6 +156,13 @@ CREATE TABLE templates (
 );
 CREATE INDEX idx_templates_created ON templates(created_at);
 "#,
+    // ---- v5：资产分类（P016B P2）----
+    //
+    // 角色 / 场景 / 道具 / 风格 / 音效 这类固定分类，比自由标签更好点选；
+    // 空字符串 = 未分类。自由标签（tags）保留，两者互不干扰。
+    r#"
+ALTER TABLE assets ADD COLUMN category TEXT NOT NULL DEFAULT '';
+"#,
 ];
 
 /// 连接包在 Arc 里，命令可以把它交给工作线程，不必占着主线程。

@@ -18,6 +18,9 @@ import { Icon } from "./lib/icon";
 
 const MAX_ASSET_BYTES = 30 * 1024 * 1024;
 
+/** P016B P2：资产固定分类。空串 = 未分类，和自由标签（tags）互不干扰。 */
+const ASSET_CATEGORIES = ["角色", "场景", "道具", "风格", "音效"] as const;
+
 async function fileToBase64(file: Blob): Promise<string> {
   return bytesToBase64(new Uint8Array(await file.arrayBuffer()));
 }
@@ -41,6 +44,8 @@ export function AssetLibrary({ onBack, onNotice }: AssetLibraryProps) {
   const assets = useMemo(() => assetsQuery.data ?? [], [assetsQuery.data]);
 
   const [query, setQuery] = useState("");
+  // P016B P2：分类筛选。all = 全部，none = 未分类
+  const [category, setCategory] = useState<string>("all");
   const [importing, setImporting] = useState(0);
   const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const [confirmId, setConfirmId] = useState<string | null>(null);
@@ -53,13 +58,19 @@ export function AssetLibrary({ onBack, onNotice }: AssetLibraryProps) {
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return assets;
-    return assets.filter(
-      (a) =>
+    return assets.filter((a) => {
+      if (category === "none") {
+        if (a.category !== "") return false;
+      } else if (category !== "all" && a.category !== category) {
+        return false;
+      }
+      if (!q) return true;
+      return (
         a.title.toLowerCase().includes(q) ||
-        a.tags.some((t) => t.toLowerCase().includes(q)),
-    );
-  }, [assets, query]);
+        a.tags.some((t) => t.toLowerCase().includes(q))
+      );
+    });
+  }, [assets, query, category]);
 
   // 菜单点外面就关掉
   useEffect(() => {
@@ -139,6 +150,17 @@ export function AssetLibrary({ onBack, onNotice }: AssetLibraryProps) {
     onSuccess: () => invalidate(),
     onError: (error: unknown) =>
       onNotice(`标签没存上:${error instanceof Error ? error.message : String(error)}`, "error"),
+  });
+
+  // P016B P2：固定分类
+  const categoryMutation = useMutation({
+    mutationFn: (input: { id: string; category: string }) => api.setAssetCategory(input),
+    onSuccess: (_data, input) => {
+      invalidate();
+      onNotice(input.category ? `已归到「${input.category}」` : "已设为未分类");
+    },
+    onError: (error: unknown) =>
+      onNotice(`分类没存上:${error instanceof Error ? error.message : String(error)}`, "error"),
   });
 
   const deleteMutation = useMutation({
@@ -225,6 +247,29 @@ export function AssetLibrary({ onBack, onNotice }: AssetLibraryProps) {
           className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--bg-deep)] pl-[26px] pr-2 text-[12px] text-[var(--text)] outline-none placeholder:text-[var(--dim)] focus:border-[var(--accent)]"
           style={{ minHeight: 0 }}
         />
+      </div>
+
+      {/* P016B P2：固定分类筛选（比自由标签好点选） */}
+      <div className="flex flex-wrap gap-1 px-0.5 pb-0.5">
+        {[
+          { value: "all", label: "全部" },
+          ...ASSET_CATEGORIES.map((item) => ({ value: item, label: item })),
+          { value: "none", label: "未分类" },
+        ].map((item) => (
+          <button
+            key={item.value}
+            type="button"
+            aria-pressed={category === item.value}
+            className={`rounded-full px-1.5 py-0.5 text-[10.5px] transition-colors ${
+              category === item.value
+                ? "bg-[var(--accent)] font-medium text-[var(--on-accent)]"
+                : "text-[var(--dim)] hover:bg-white/10 hover:text-[var(--text)]"
+            }`}
+            onClick={() => setCategory(item.value)}
+          >
+            {item.label}
+          </button>
+        ))}
       </div>
 
       {/* 网格 */}
@@ -329,6 +374,11 @@ export function AssetLibrary({ onBack, onNotice }: AssetLibraryProps) {
             setMenu(null);
             setConfirmId(id);
           }}
+          onCategory={(next) => {
+            const id = menu.id;
+            setMenu(null);
+            categoryMutation.mutate({ id, category: next });
+          }}
         />
       )}
     </div>
@@ -340,14 +390,18 @@ function AssetMenu({
   onRename,
   onTags,
   onDelete,
+  onCategory,
 }: {
   menu: { id: string; x: number; y: number };
   onRename: () => void;
   onTags: () => void;
   onDelete: () => void;
+  onCategory: (category: string) => void;
 }) {
   const item =
     "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] text-[var(--text)] transition-colors hover:bg-white/10";
+  const catItem =
+    "rounded-md px-1.5 py-1 text-[12px] text-[var(--text)] transition-colors hover:bg-white/10";
   return (
     <div
       className="canvas-fade-in fixed z-50 w-36 rounded-xl border border-[var(--border)] p-1 shadow-2xl backdrop-blur"
@@ -368,6 +422,25 @@ function AssetMenu({
         <Icon name="pin" size={14} />
         加标签
       </button>
+      {/* P016B P2：固定分类 */}
+      <div className="my-1 border-t border-white/10 pt-1">
+        <p className="px-2.5 pb-0.5 text-[10.5px] text-[var(--dim)]">分类</p>
+        <div className="grid grid-cols-2 gap-0.5 px-1">
+          {ASSET_CATEGORIES.map((name) => (
+            <button
+              key={name}
+              type="button"
+              className={catItem}
+              onClick={() => onCategory(name)}
+            >
+              {name}
+            </button>
+          ))}
+          <button type="button" className={catItem} onClick={() => onCategory("")}>
+            未分类
+          </button>
+        </div>
+      </div>
       <button
         type="button"
         className={`${item} text-[#ff9b8a] hover:bg-[rgba(179,64,46,0.22)]`}
@@ -452,7 +525,7 @@ function AssetCell({
       draggable
       onDragStart={onDragStartEvent}
       onContextMenu={onContextMenu}
-      title={`${asset.title}${asset.tags.length > 0 ? `\n标签：${asset.tags.join("、")}` : ""}\n拖到画布 = 复制一份`}
+      title={`${asset.title}${asset.category ? `\n分类：${asset.category}` : ""}${asset.tags.length > 0 ? `\n标签：${asset.tags.join("、")}` : ""}\n拖到画布 = 复制一份`}
     >
       {src ? (
         <img
@@ -468,7 +541,12 @@ function AssetCell({
         </div>
       )}
 
-      {/* 有标签就点一个小圆点，别在缩略图上堆字 */}
+      {/* P016B P2：分类角标；有标签就点一个小圆点，别在缩略图上堆字 */}
+      {asset.category && (
+        <span className="pointer-events-none absolute left-1 top-1 rounded-full bg-[rgba(6,12,29,0.82)] px-1.5 py-0.5 text-[9.5px] leading-none text-[var(--accent)]">
+          {asset.category}
+        </span>
+      )}
       {asset.tags.length > 0 && (
         <span
           className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full"

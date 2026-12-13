@@ -254,6 +254,8 @@ function snapshotOf(data: Board): Snapshot {
 
 interface NodeActions {
   open: (node: CanvasNode) => void;
+  /** P016B P2：只改标题/正文，不打开大图（悬停工具条上的铅笔） */
+  edit: (node: CanvasNode) => void;
   download: (node: CanvasNode) => void;
   duplicate: (node: CanvasNode) => void;
   requestDelete: (node: CanvasNode) => void;
@@ -667,6 +669,18 @@ const NodeView = memo(function NodeView({
               onClick={() => actions.open(node)}
             >
               <Icon name={isMedia ? "maximize" : isTask ? "chat" : "pencil"} size={16} />
+            </button>
+          )}
+          {/* P016B P2：图片/视频/任务节点也能只改标题和备注，不用先开大图 */}
+          {(isMedia || isTask) && (
+            <button
+              type="button"
+              aria-label={`编辑「${node.title}」的标题和备注`}
+              title="编辑标题 / 备注"
+              className={hoverButton}
+              onClick={() => actions.edit(node)}
+            >
+              <Icon name="pencil" size={16} />
             </button>
           )}
           {isMedia && (
@@ -1317,6 +1331,8 @@ export function App() {
   const [helpOpen, setHelpOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  // P016B P2：搜索按节点类型筛（图片 / 视频 / 文本 / 任务）
+  const [searchKind, setSearchKind] = useState<"all" | "image" | "video" | "text" | "task">("all");
   const [minimapOn, setMinimapOn] = useState(
     () => typeof window === "undefined" || window.innerWidth >= 640,
   );
@@ -1339,6 +1355,8 @@ export function App() {
     tags: string;
     note: string;
   } | null>(null);
+  // P016B P2：交给外部 Agent 的文本（用户自己复制走）
+  const [handoffText, setHandoffText] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ text: string; tone: "info" | "error" } | null>(null);
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
   const [uploading, setUploading] = useState(0);
@@ -2395,15 +2413,28 @@ export function App() {
     showNotice,
   ]);
 
+  // P016B P2：只改标题/正文（悬停工具条的铅笔），和「打开大图/编辑文字」分开
+  const editNode = useCallback((node: CanvasNode) => {
+    setEditorError("");
+    setEditor({
+      mode: "edit",
+      nodeId: node.id,
+      kind: node.kind,
+      title: node.title,
+      body: node.body,
+    });
+  }, []);
+
   const nodeActions = useMemo<NodeActions>(
     () => ({
       open: openNode,
+      edit: editNode,
       download: (node) => void downloadOriginal(node),
       duplicate: (node) => duplicateByIds([node.id]),
       requestDelete: requestDeleteNode,
       openGallery: (stackId) => setGalleryStackId(stackId),
     }),
-    [openNode, downloadOriginal, duplicateByIds, requestDeleteNode],
+    [openNode, editNode, downloadOriginal, duplicateByIds, requestDeleteNode],
   );
 
   // --- upload / create -----------------------------------------------------------
@@ -2737,6 +2768,42 @@ export function App() {
         "error",
       );
     }
+  };
+
+  // P016B P8：把画布交给外部 Agent —— 生成一份带上下文的说明，用户复制走。
+  // 不直接调外部 Agent（每家接法不同），但把「该发什么」预备好：
+  // 画布规模、要动的节点、本机 MCP 能用哪些工具、以及留给用户写要求的一段。
+  const buildHandoff = (focus: CanvasNode | null): string => {
+    const focusNodes = focus ? [focus] : selectedNodes;
+    const lines: string[] = [
+      "# 星空画布交接",
+      "",
+      `画布：「${activeTitle}」（boardId: ${activeBoardId ?? "未知"}）`,
+      `规模：${nodes.length} 节点 · ${edges.length} 连线 · ${groups.length} 分组`,
+      "",
+    ];
+    if (focusNodes.length > 0) {
+      lines.push(`## 这次要动的节点（${focusNodes.length}）`);
+      for (const item of focusNodes) {
+        lines.push(
+          `- [${item.kind}] 「${item.title}」 位置 (${Math.round(item.x)}, ${Math.round(item.y)}) 尺寸 ${Math.round(item.w)}×${Math.round(item.h)}`,
+        );
+        if (item.prompt) lines.push(`  提示词：${item.prompt}`);
+        if (item.body && item.body !== item.prompt) {
+          lines.push(`  正文：${item.body.slice(0, 160)}`);
+        }
+      }
+      lines.push("");
+    }
+    lines.push("## 本机 MCP 服务");
+    lines.push(
+      "本机跑着 `star-canvas` 的 MCP server，可以直接读改这块画布。可用工具：`list_boards` / `get_board` / `create_text_node` / `add_image_node` / `update_node` / `create_edge` / `delete_node` / `get_usage`。",
+    );
+    lines.push("先用 `get_board` 读一遍当前画布再动手，改完说清楚动了哪些节点。");
+    lines.push("");
+    lines.push("## 我要你做的事");
+    lines.push("（在这里写你的要求，然后把整段发给外部 Agent）");
+    return lines.join("\n");
   };
 
   // P012d：快捷输入条提交。走和对话抽屉同一条链路（api.sendMessage），
@@ -3930,17 +3997,21 @@ export function App() {
 
   const searchResults = useMemo(() => {
     const tokens = searchQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const pool = visibleNodes;
+    const pool =
+      searchKind === "all"
+        ? visibleNodes
+        : visibleNodes.filter((node) => node.kind === searchKind);
     const matched =
       tokens.length > 0
-        ? pool.filter((n) => {
+        ? pool.filter((node) => {
+            // P016B P2：提示词也要能搜到 —— 很多节点标题一样，只有 prompt 不一样
             const haystack =
-              `${n.title} ${n.body} ${n.origFilename ?? ""}`.toLowerCase();
+              `${node.title} ${node.body} ${node.prompt ?? ""} ${node.origFilename ?? ""}`.toLowerCase();
             return tokens.every((token) => haystack.includes(token));
           })
         : pool;
     return matched.slice(0, 14);
-  }, [searchQuery, visibleNodes]);
+  }, [searchQuery, searchKind, visibleNodes]);
 
   const locateNode = (node: CanvasNode) => {
     setSelectedIds([node.id]);
@@ -5790,6 +5861,13 @@ export function App() {
                 setGroupDialog({ mode: "rename", groupId: group.id, title: group.title });
               }}
               onDissolveGroup={dissolveGroup}
+              onHandoff={() => {
+                const focus = contextMenu.nodeId
+                  ? (nodeById.get(contextMenu.nodeId) ?? null)
+                  : null;
+                setContextMenu(null);
+                setHandoffText(buildHandoff(focus));
+              }}
             />
           )}
 
@@ -5802,9 +5880,9 @@ export function App() {
                     <Icon name="search" size={17} />
                   </span>
                   <input
-                    aria-label="搜索节点名称或内容"
+                    aria-label="搜索节点名称、提示词或内容"
                     className="min-w-0 flex-1 bg-transparent text-[15px] text-[var(--text)] outline-none placeholder:text-[var(--dim)]"
-                    placeholder="按名称或内容搜索节点…"
+                    placeholder="按名称 / 提示词 / 内容搜…"
                     value={searchQuery}
                     autoFocus
                     onChange={(event) => setSearchQuery(event.target.value)}
@@ -5822,6 +5900,32 @@ export function App() {
                   >
                     <Icon name="x" size={15} />
                   </button>
+                </div>
+                {/* P016B P2：按类型筛 —— 板上图多了以后，只搜「文本节点里的提示词」很有用 */}
+                <div className="flex flex-wrap items-center gap-1 border-t border-[var(--border)] px-2.5 py-1.5">
+                  {(
+                    [
+                      { value: "all", label: "全部" },
+                      { value: "image", label: "图片" },
+                      { value: "video", label: "视频" },
+                      { value: "text", label: "文本" },
+                      { value: "task", label: "任务" },
+                    ] as const
+                  ).map((option) => (
+                    <button
+                      key={option.value}
+                      type="button"
+                      aria-pressed={searchKind === option.value}
+                      className={`rounded-full px-2.5 py-0.5 text-[11.5px] transition-colors ${
+                        searchKind === option.value
+                          ? "bg-[var(--accent)] font-medium text-[var(--on-accent)]"
+                          : "text-[var(--dim)] hover:bg-white/10 hover:text-[var(--text)]"
+                      }`}
+                      onClick={() => setSearchKind(option.value)}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
                 </div>
                 <div className="max-h-[46dvh] overflow-y-auto border-t border-[var(--border)] p-1.5">
                   {searchResults.length === 0 ? (
@@ -6397,6 +6501,58 @@ export function App() {
         </div>
       )}
 
+      {/* P016B P2：交给外部 Agent 的说明文本（用户自己复制走） */}
+      {handoffText !== null && (
+        <div
+          data-canvas-ui
+          className="absolute inset-0 z-50 flex items-center justify-center bg-[rgba(6,12,29,0.55)] px-6"
+          onClick={() => setHandoffText(null)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-2xl"
+            onClick={(event) => event.stopPropagation()}
+            role="dialog"
+            aria-label="交给外部 Agent"
+          >
+            <p className="text-[15px] font-medium">交给外部 Agent</p>
+            <p className="mt-1 text-[12px] leading-relaxed text-[var(--dim)]">
+              下面是这块画布的上下文和本机 MCP 的用法。补上你的要求，整段发给外部 Agent 就行。
+            </p>
+            <textarea
+              value={handoffText}
+              onChange={(event) => setHandoffText(event.target.value)}
+              rows={12}
+              aria-label="交接说明"
+              className="mt-3 w-full resize-y rounded-xl border border-[var(--border)] bg-[rgba(6,12,29,0.6)] px-3 py-2 font-mono text-[12px] leading-relaxed text-[var(--text)] outline-none focus:border-[var(--accent)]"
+            />
+            <div className="mt-3 flex gap-2">
+              <button
+                type="button"
+                className="flex-1 rounded-full border border-[var(--border)] px-4 py-2 text-sm"
+                onClick={() => setHandoffText(null)}
+              >
+                关闭
+              </button>
+              <button
+                type="button"
+                className="flex-1 rounded-full px-4 py-2 text-sm font-medium"
+                style={{ background: "var(--accent)", color: "var(--on-accent)" }}
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(handoffText);
+                    showNotice("已复制,粘给外部 Agent 就行");
+                  } catch {
+                    showNotice("复制不了,手动选中文本 Ctrl+C", "error");
+                  }
+                }}
+              >
+                复制
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* help / shortcuts */}
       {helpOpen && (
         <div
@@ -6444,6 +6600,7 @@ export function App() {
               <li><b className="text-[var(--text)]">和未晞对话生成</b>:点左边栏「和未晞对话」(或按 C)打开抽屉,直接聊天,或选图片/视频、比例、数量/时长发任务;输入 @ 引用画布节点当参考,也可一键引用当前选中节点。发送后任务节点先落在画布右侧并连好血缘线,未晞生成完结果自动取代它落位,回复附缩略图点按定位。任务可取消,失败可重试,重试另落新节点不覆盖旧结果。</li>
               <li><b className="text-[var(--text)]">视频节点</b>:上传/拖放视频文件即可成节点,画布上点播放键预览,双击全屏播放,可下载原文件;与图片一样连线、分组、堆叠、标状态。</li>
               <li><b className="text-[var(--text)]">一致性清单</b>:生成结果节点选中后点底部「一致性清单」,对着 S1 逐项核银白渐变紫发、星芒瞳、M 四处、腰封无字等八项,通过/不通过/不适用,全过再标定稿;面板里也能看到完整提示词、引用节点与生成时间。</li>
+              <li><b className="text-[var(--text)]">搜索与交接</b>:Ctrl+F 搜节点(名称 / 提示词 / 正文),搜完能按类型只看图片、视频、文本或任务;资产库顶部有角色 / 场景 / 道具 / 风格 / 音效分类,右键也能改。想把画布交给外部 Agent(Claude、Cursor 等),右键节点选「复制给外部 Agent」,会生成带画布上下文和本机 MCP 用法的说明,补上要求整段发过去就行。</li>
               <li><b className="text-[var(--text)]">按画布来</b>:任务若一直待处理,回聊天跟我说「按画布来」,我会读取队列生成写回,和画布内发送走同一条路。</li>
             </ul>
             <div className="mt-5">
@@ -6710,6 +6867,7 @@ function ContextMenu({
   onUnstack,
   onRenameGroup,
   onDissolveGroup,
+  onHandoff,
 }: {
   pos: { left: number; top: number };
   node: CanvasNode | null;
@@ -6727,6 +6885,8 @@ function ContextMenu({
   onUnstack: (stackId: string) => void;
   onRenameGroup: (group: CanvasGroup) => void;
   onDissolveGroup: (group: CanvasGroup) => void;
+  /** P016B P2：生成交接给外部 Agent 的说明文本 */
+  onHandoff: () => void;
 }) {
   const item =
     "flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-sm text-[var(--text)] transition-colors hover:bg-white/10 active:bg-white/15";
@@ -6843,6 +7003,11 @@ function ContextMenu({
           <button type="button" className={item} onClick={() => onLock(node)}>
             <Icon name={node.locked ? "unlock" : "lock"} size={16} />
             {node.locked ? "解锁节点" : "锁定节点(防误删)"}
+          </button>
+          {/* P016B P2：把这张节点（或整块画布）交接给外部 Agent */}
+          <button type="button" className={item} onClick={onHandoff}>
+            <Icon name="sparkles" size={16} />
+            复制给外部 Agent
           </button>
           <button
             type="button"

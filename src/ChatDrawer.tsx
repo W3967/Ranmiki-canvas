@@ -57,14 +57,27 @@ const DURATIONS: { value: DurationTier; label: string }[] = [
   { value: "long", label: "长 · 约15秒" },
 ];
 
-/** 生图通道：短名字 + 费用口径（P016B P1-7：生成前就能看出这一张花不花钱）。 */
+/** 生图通道：短名字 + 能力行 + 费用口径（P016B P1-7/P2：生成前就知道能不能用、花不花钱）。 */
 const CHANNELS = [
-  { value: "comfy", label: "本机 ComfyUI", cost: "免费", hint: "本机 ComfyUI，零费用" },
-  { value: "doubao", label: "豆包 API", cost: "按张计费", hint: "火山方舟，按张计费" },
+  {
+    value: "comfy",
+    label: "本机 ComfyUI",
+    capability: "本机模型 · 1K 档",
+    cost: "免费",
+    hint: "本机 ComfyUI，零费用",
+  },
+  {
+    value: "doubao",
+    label: "豆包 API",
+    capability: "火山方舟 · 1K/1.5K/2K",
+    cost: "按张计费",
+    hint: "火山方舟，按张计费",
+  },
   // P014：驱动本机豆包电脑版，用客户端权益/免费额度
   {
     value: "doubao-app",
     label: "豆包客户端",
+    capability: "本机客户端 · 会员权益",
     cost: "吃客户端额度",
     hint: "用本机豆包客户端的会员权益/免费额度",
   },
@@ -220,6 +233,14 @@ export function ChatDrawer({
   const settingsQuery = useQuery({
     queryKey: ["settings"],
     queryFn: () => api.getSettings(),
+  });
+  // P016B P2：通道能不能用 —— 抽屉打开时探一次（会真去连本机服务），一分钟内不重复探
+  const channelStatusQuery = useQuery({
+    queryKey: ["channel-status"],
+    queryFn: () => api.channelStatus({}),
+    enabled: open,
+    staleTime: 60_000,
+    retry: false,
   });
   useEffect(() => {
     if (channelTouched) return;
@@ -549,6 +570,15 @@ export function ChatDrawer({
   const refChips = (ids: readonly string[], removable: boolean): ReactNode => {
     const slots = slotsFor(ids);
     return ids.map((id) => refChip(id, removable, slots.get(id)));
+  };
+
+  // P016B P2：通道可用性 —— null 表示还没探到，别急着显示「不可用」
+  const channelReady = (value: "comfy" | "doubao" | "doubao-app"): boolean | null => {
+    const data = channelStatusQuery.data;
+    if (!data) return null;
+    if (value === "comfy") return data.comfy;
+    if (value === "doubao") return data.ark;
+    return data.doubaoApp.running;
   };
 
   // P0-1：当前参考图张数 / 提示词里越界的「图N」（只提醒，不拦发送）
@@ -989,24 +1019,76 @@ export function ChatDrawer({
                   </div>
                 )}
                 {mode === "image" && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="w-8 shrink-0 text-[11.5px] text-[var(--dim)]">通道</span>
-                    {CHANNELS.map((opt) => (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11.5px] text-[var(--dim)]">通道</span>
                       <button
-                        key={opt.value}
                         type="button"
-                        aria-pressed={channel === opt.value}
-                        aria-label={`生图通道 ${opt.label}`}
-                        title={opt.hint}
-                        className={chipButton(channel === opt.value)}
-                        onClick={() => {
-                          setChannel(opt.value);
-                          setChannelTouched(true);
-                        }}
+                        aria-label="重新探测通道"
+                        title="重新探测本机 ComfyUI / 豆包客户端"
+                        disabled={channelStatusQuery.isFetching}
+                        className="text-[10.5px] text-[var(--dim)] transition-colors hover:text-[var(--text)] disabled:opacity-40"
+                        onClick={() => void channelStatusQuery.refetch()}
                       >
-                        {opt.label}
+                        {channelStatusQuery.isFetching ? "探测中…" : "重新探测"}
                       </button>
-                    ))}
+                    </div>
+                    {CHANNELS.map((opt) => {
+                      const ready = channelReady(opt.value);
+                      const active = channel === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          aria-pressed={active}
+                          aria-label={`生图通道 ${opt.label}`}
+                          title={opt.hint}
+                          className={`flex w-full items-center gap-2 rounded-lg border px-2 py-1.5 text-left transition-colors ${
+                            active
+                              ? "border-[var(--accent)] bg-[rgba(242,197,114,0.10)]"
+                              : "border-transparent hover:bg-white/[0.06]"
+                          }`}
+                          onClick={() => {
+                            setChannel(opt.value);
+                            setChannelTouched(true);
+                          }}
+                        >
+                          <span
+                            className="h-1.5 w-1.5 shrink-0 rounded-full"
+                            style={{
+                              background:
+                                ready === null ? "var(--dim)" : ready ? "#8fd0a8" : "#f0a294",
+                            }}
+                          />
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-[12.5px] text-[var(--text)]">
+                              {opt.label}
+                            </span>
+                            <span className="block truncate text-[10.5px] text-[var(--dim)]">
+                              {opt.capability} ·{" "}
+                              {ready === null ? "探测中" : ready ? "可用" : "不可用"}
+                            </span>
+                          </span>
+                          <span
+                            className="shrink-0 rounded-full border px-1.5 py-0.5 text-[9.5px] leading-none"
+                            style={{
+                              color: opt.value === "doubao" ? "#f2c572" : "#8fd0a8",
+                              borderColor:
+                                opt.value === "doubao"
+                                  ? "rgba(242,197,114,0.5)"
+                                  : "rgba(143,208,168,0.5)",
+                            }}
+                          >
+                            {opt.cost}
+                          </span>
+                          {active && (
+                            <span className="shrink-0 text-[var(--accent)]">
+                              <CIcon name="check" size={13} />
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
                 {mode === "image" && channel === "doubao-app" && count > 1 && (

@@ -33,6 +33,9 @@ pub struct Asset {
     pub natural_w: Option<i64>,
     pub natural_h: Option<i64>,
     pub tags: Vec<String>,
+    /// P016B P2：固定分类（角色/场景/道具/风格/音效），空串 = 未分类
+    #[serde(default)]
+    pub category: String,
     pub created_at: i64,
 }
 
@@ -59,7 +62,7 @@ fn asset_thumb_dir(data_dir: &Path) -> PathBuf {
 }
 
 const ASSET_COLS: &str =
-    "id, title, blob_key, thumb_key, mime, natural_w, natural_h, tags, created_at";
+    "id, title, blob_key, thumb_key, mime, natural_w, natural_h, tags, created_at, category";
 
 fn map_asset(r: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
     let tags_raw: String = r.get(7)?;
@@ -73,6 +76,7 @@ fn map_asset(r: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
         natural_h: r.get(6)?,
         tags: serde_json::from_str(&tags_raw).unwrap_or_default(),
         created_at: r.get(8)?,
+        category: r.get(9)?,
     })
 }
 
@@ -137,11 +141,12 @@ pub fn insert(
         natural_w,
         natural_h,
         tags: Vec::new(),
+        category: String::new(),
         created_at: now_ms(),
     };
     conn.execute(
-        "INSERT INTO assets (id, title, blob_key, thumb_key, mime, natural_w, natural_h, tags, created_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        "INSERT INTO assets (id, title, blob_key, thumb_key, mime, natural_w, natural_h, tags, created_at, category)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
         params![
             asset.id,
             asset.title,
@@ -151,7 +156,8 @@ pub fn insert(
             asset.natural_w,
             asset.natural_h,
             serde_json::to_string(&asset.tags).unwrap_or_else(|_| "[]".into()),
-            asset.created_at
+            asset.created_at,
+            asset.category
         ],
     )
     .map_err(|e| format!("写资产记录失败: {e}"))?;
@@ -165,6 +171,24 @@ pub fn rename(conn: &rusqlite::Connection, id: &str, title: &str) -> Result<(), 
     }
     let changed = conn
         .execute("UPDATE assets SET title=?2 WHERE id=?1", params![id, title])
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Err("资产不存在".to_string());
+    }
+    Ok(())
+}
+
+/// P016B P2：预置分类。固定几种比自由标签好点选，值也干净。
+pub const CATEGORIES: [&str; 5] = ["角色", "场景", "道具", "风格", "音效"];
+
+/// 设固定分类；空字符串 = 未分类。只认预置值，防止手滑写进奇怪的东西。
+pub fn set_category(conn: &rusqlite::Connection, id: &str, category: &str) -> Result<(), String> {
+    let category = category.trim();
+    if !category.is_empty() && !CATEGORIES.contains(&category) {
+        return Err(format!("不认识的分类：{category}"));
+    }
+    let changed = conn
+        .execute("UPDATE assets SET category=?2 WHERE id=?1", params![id, category])
         .map_err(|e| e.to_string())?;
     if changed == 0 {
         return Err("资产不存在".to_string());

@@ -384,6 +384,14 @@ export function createMockApi(): StarCanvasApi {
     async enhancePrompt(brief: string) {
       return brief;
     },
+    // P016B P2：mock 环境没有本机服务，直接报不可用
+    async channelStatus() {
+      return {
+        comfy: false,
+        ark: false,
+        doubaoApp: { port: 0, running: false, chatPage: false, exe: null },
+      };
+    },
     // P016B P1-8：模板要后端建表 + 存媒体，mock 环境给空列表，别假装能用
     async listTemplates() {
       return [];
@@ -885,6 +893,9 @@ export function createMockApi(): StarCanvasApi {
       throw new Error("浏览器 mock 数据层没有资产库，请用桌面版");
     },
     async setAssetTags() {
+      throw new Error("浏览器 mock 数据层没有资产库，请用桌面版");
+    },
+    async setAssetCategory() {
       throw new Error("浏览器 mock 数据层没有资产库，请用桌面版");
     },
     async deleteAsset() {

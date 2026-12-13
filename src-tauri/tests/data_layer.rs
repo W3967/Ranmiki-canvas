@@ -63,8 +63,8 @@ fn migration_creates_six_tables_with_expected_columns() {
 
     assert_eq!(
         database.schema_version().unwrap(),
-        4,
-        "应迁移到 v4（P016B P1-8 加了组模板 templates 表）"
+        5,
+        "应迁移到 v5（P016B P2 给资产加了分类列）"
     );
 
     let conn = database.lock();
@@ -75,7 +75,7 @@ fn migration_creates_six_tables_with_expected_columns() {
         ("groups", 9),
         ("tasks", 18),
         ("messages", 8),
-        ("assets", 9),
+        ("assets", 10),
         ("templates", 7),
     ];
     for (table, want_cols) in expected {
@@ -190,7 +190,7 @@ fn reopen_after_restart_keeps_data() {
     let database = Db::open(&dir).unwrap();
     // 注意顺序：schema_version() 内部会 lock()，必须先查完再拿 conn，
     // 否则同一线程对 std::sync::Mutex 重入 lock = 死锁（P002 第一次跑就挂在这）。
-    assert_eq!(database.schema_version().unwrap(), 4);
+    assert_eq!(database.schema_version().unwrap(), 5);
     let conn = database.lock();
     let data = db::get_board_data(&conn, "board-r").unwrap();
     assert_eq!(data.board.title, "重启测试");
@@ -2087,5 +2087,51 @@ fn template_saves_group_skeleton_and_applies_to_board() {
             .unwrap()
             .is_empty()
     );
+}
+
+// --- P016B P2：资产分类 -----------------------------------------------------
+
+/// 分类只认预置值，空串表示未分类。
+#[test]
+fn asset_category_accepts_only_known_values() {
+    use ranmiki_canvas_lib::assets;
+
+    let dir = tmp_dir("asset-category");
+    let database = Db::open(&dir).unwrap();
+    let png = sample_png_pixels(16, 16);
+    let asset = {
+        let conn = database.lock();
+        assets::insert(
+            &conn,
+            &database.data_dir,
+            "分类测试".into(),
+            "c.png",
+            "image/png".into(),
+            &png,
+            Some(16),
+            Some(16),
+        )
+        .unwrap()
+    };
+    assert_eq!(asset.category, "", "默认是未分类");
+
+    {
+        let conn = database.lock();
+        assets::set_category(&conn, &asset.id, "角色").unwrap();
+        assert!(
+            assets::set_category(&conn, &asset.id, "乱写的").is_err(),
+            "只认预置分类"
+        );
+        assert_eq!(
+            assets::get(&conn, &asset.id).unwrap().unwrap().category,
+            "角色"
+        );
+        assets::set_category(&conn, &asset.id, "").unwrap();
+        assert_eq!(
+            assets::get(&conn, &asset.id).unwrap().unwrap().category,
+            "",
+            "空串能清回未分类"
+        );
+    }
 }
 

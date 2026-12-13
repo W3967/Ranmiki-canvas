@@ -379,6 +379,8 @@ export interface StarCanvasApi {
   enhancePrompt(brief: string): Promise<string>;
   setArkKey(key: string): Promise<{ ok: true }>;
   arkKeyConfigured(): Promise<boolean>;
+  /** P016B P2：三条生图通道现在能不能用（探测本机 ComfyUI / 方舟密钥 / 豆包客户端） */
+  channelStatus(args: Record<string, never>): Promise<ChannelStatus>;
   /** P009c：把节点原图复制到指定路径（保存框由前端先弹）。 */
   saveOriginalTo(args: { boardId: string; nodeId: string; dest: string }): Promise<{ ok: true }>;
 
@@ -396,6 +398,8 @@ export interface StarCanvasApi {
   }): Promise<Asset>;
   renameAsset(args: { id: string; title: string }): Promise<{ ok: true }>;
   setAssetTags(args: { id: string; tags: string[] }): Promise<{ ok: true }>;
+  /** P016B P2：设固定分类，空串 = 未分类 */
+  setAssetCategory(args: { id: string; category: string }): Promise<{ ok: true }>;
   deleteAsset(args: { id: string }): Promise<{ ok: true }>;
   /** 从资产库拖到画布：复制文件和缩略图，建一个图片节点。 */
   addAssetToBoard(args: {
@@ -822,6 +826,11 @@ function createTauriApi(): StarCanvasApi {
       return invoke<boolean>("ark_key_configured", {});
     },
 
+    // P016B P2：通道可用性探测（会真去连 ComfyUI / 豆包客户端，别在渲染里反复调）
+    async channelStatus() {
+      return invoke<ChannelStatus>("channel_status");
+    },
+
     /** P009c：把节点原图复制到指定路径（保存框由前端先弹）。 */
     async saveOriginalTo(args: { boardId: string; nodeId: string; dest: string }) {
       await invoke("save_original_to", args);
@@ -856,6 +865,11 @@ function createTauriApi(): StarCanvasApi {
 
     async setAssetTags(args) {
       await invoke("set_asset_tags", { id: args.id, tags: args.tags });
+      return { ok: true as const };
+    },
+
+    async setAssetCategory(args) {
+      await invoke("set_asset_category", { id: args.id, category: args.category });
       return { ok: true as const };
     },
 
@@ -926,6 +940,8 @@ export interface Asset {
   naturalW: number | null;
   naturalH: number | null;
   tags: string[];
+  /** P016B P2：固定分类（角色/场景/道具/风格/音效）；空串 = 未分类 */
+  category: string;
   createdAt: number;
   /** 运行时由 decorateAsset 补上，不入库 */
   thumbUrl?: string | null;
@@ -947,6 +963,21 @@ export interface Template {
   nodeCount: number;
   /** 运行时由 decorateTemplate 补上，不入库 */
   previewUrl?: string | null;
+}
+
+/** P016B P2：三条生图通道的可用性快照。 */
+export interface ChannelStatus {
+  /** 本机 ComfyUI 是否在跑（/system_stats 探活） */
+  comfy: boolean;
+  /** 火山方舟密钥是否已配置 */
+  ark: boolean;
+  /** 豆包电脑版客户端的状态 */
+  doubaoApp: {
+    port: number;
+    running: boolean;
+    chatPage: boolean;
+    exe: string | null;
+  };
 }
 
 /** P008：设置在 settings.json 里，密钥不在这里。 */

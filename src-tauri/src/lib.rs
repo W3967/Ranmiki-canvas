@@ -1060,6 +1060,13 @@ fn set_asset_tags(state: State<AppState>, id: String, tags: Vec<String>) -> Resu
     assets::set_tags(&conn, &id, &tags)
 }
 
+/// P016B P2：设固定分类（角色/场景/道具/风格/音效），空串 = 未分类。
+#[tauri::command]
+fn set_asset_category(state: State<AppState>, id: String, category: String) -> Result<(), String> {
+    let conn = state.db.lock();
+    assets::set_category(&conn, &id, &category)
+}
+
 /// 删除资产：文件进回收站（7 天内可通过备份找回），表行立即删掉。
 #[tauri::command]
 fn delete_asset(state: State<AppState>, id: String) -> Result<(), String> {
@@ -1100,6 +1107,28 @@ fn add_asset_to_board(
 #[tauri::command]
 fn doubao_app_status(state: State<AppState>) -> serde_json::Value {
     doubao_app::probe(&doubao_app::DoubaoAppConfig::from_env(&state.db.data_dir))
+}
+
+/// P016B P2：三条生图通道「现在能不能用」—— 参数面板上直接显示，不用点一次生成才知道。
+///
+/// 三个探测都是阻塞 HTTP（ComfyUI 3s 超时、豆包客户端端口 + 页面探测），
+/// 所以整段放进 blocking 线程，别占异步运行时。
+#[tauri::command]
+async fn channel_status(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let db = state.db.clone();
+    drop(state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let comfy_online = comfy::is_online(&comfy::ComfyConfig::from_env());
+        let ark_ready = secrets::open_ark(&db.data_dir).ok().flatten().is_some();
+        let app = doubao_app::probe(&doubao_app::DoubaoAppConfig::from_env(&db.data_dir));
+        serde_json::json!({
+            "comfy": comfy_online,
+            "ark": ark_ready,
+            "doubaoApp": app,
+        })
+    })
+    .await
+    .map_err(|err| format!("通道探测被中断: {err}"))
 }
 
 /// P015-③：把一句话扩写成完整的绘图提示词（用 DeepSeek）。
@@ -1352,10 +1381,13 @@ pub fn run() {
             import_asset,
             rename_asset,
             set_asset_tags,
+            set_asset_category,
             delete_asset,
             add_asset_to_board,
             // P014：豆包客户端通道
             doubao_app_status,
+            // P016B P2：通道可用性
+            channel_status,
             // P015-③：AI 帮写提示词
             enhance_prompt,
             // P016B P1-8：组模板
