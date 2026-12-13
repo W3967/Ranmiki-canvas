@@ -384,6 +384,13 @@ export function createMockApi(): StarCanvasApi {
     async enhancePrompt(brief: string) {
       return brief;
     },
+    // P017：草稿生成节点要真的写库，mock 环境直接拒绝
+    async createTaskDraft() {
+      throw new Error("这个环境没有生成节点（需要桌面端）");
+    },
+    async startTaskFromNode() {
+      throw new Error("这个环境没有生成节点（需要桌面端）");
+    },
     // P016B P2：mock 环境没有本机服务，直接报不可用
     async channelStatus() {
       return {

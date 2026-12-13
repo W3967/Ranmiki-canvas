@@ -431,6 +431,23 @@ export interface StarCanvasApi {
     x: number;
     y: number;
   }): Promise<{ ids: string[] }>;
+
+  // --- P017：草稿生成节点 ---------------------------------------------------
+  /** 建一个空的生成节点（不排队），上游连线作为参考。 */
+  createTaskDraft(args: {
+    boardId: string;
+    x: number;
+    y: number;
+    connectFromIds: string[];
+  }): Promise<{ id: string }>;
+  /** 给草稿节点写词并开跑：入边就是这次参考图（连几根吃几张）。 */
+  startTaskFromNode(args: {
+    boardId: string;
+    nodeId: string;
+    prompt: string;
+    ratio: string;
+    channel?: string;
+  }): Promise<{ taskId: string }>;
 }
 
 /**
@@ -924,6 +941,27 @@ function createTauriApi(): StarCanvasApi {
         y: args.y,
       });
       return { ids };
+    },
+
+    // --- P017：草稿生成节点 -------------------------------------------------
+
+    async createTaskDraft(args) {
+      return invoke<{ id: string }>("create_task_draft", {
+        boardId: args.boardId,
+        x: args.x,
+        y: args.y,
+        connectFromIds: args.connectFromIds,
+      });
+    },
+
+    async startTaskFromNode(args) {
+      return invoke<{ taskId: string }>("start_task_from_node", {
+        boardId: args.boardId,
+        nodeId: args.nodeId,
+        prompt: args.prompt,
+        ratio: args.ratio,
+        channel: args.channel ?? "comfy",
+      });
     },
   };
 }

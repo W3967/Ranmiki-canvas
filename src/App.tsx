@@ -542,7 +542,8 @@ const NodeView = memo(function NodeView({
               }}
             />
             <div className="min-h-0 flex-1 overflow-hidden whitespace-pre-wrap text-[13.5px] leading-[1.75] text-[#c9d4f5]">
-              {node.body}
+              {node.body ||
+                (taskStatus ? "" : "点一下写提示词\n把想参考的图连过来当参考")}
             </div>
             <div className="mt-2 shrink-0 text-[11.5px] leading-relaxed text-[var(--dim)]">
               {taskStatus === "pending"
@@ -553,7 +554,7 @@ const NodeView = memo(function NodeView({
                     ? "生成失败了,打开对话可以重试"
                     : taskStatus === "cancelled"
                       ? "已取消,打开对话可以重试"
-                      : "任务占位节点"}
+                      : "生成节点:连线即参考,写词才开画"}
             </div>
             {generating && <GeneratingOverlay />}
           </div>
@@ -1383,14 +1384,6 @@ export function App() {
   const [inlineComposer, setInlineComposer] = useState<string | null>(null);
   // 单击后延一小会儿再弹 —— 得先让双击有机会取消它，否则双击打开大图时会闪一下
   const inlineTimerRef = useRef<number | undefined>(undefined);
-  // P016B 修复：「图片生成」不直接发任务，先弹写词条，用户写了提示词才生成。
-  // at = null 是点加号发起（任务卡落右侧）；给了坐标是拖到空白（任务卡落松手点）。
-  const [spawnDraft, setSpawnDraft] = useState<{
-    fromId: string;
-    sx: number;
-    sy: number;
-    at: { x: number; y: number } | null;
-  } | null>(null);
   // P012d：按住空格松手弹出的快捷输入（空格+拖动仍然是平移）
   // 只存「开没开」，参考图不存快照 —— 跟着当前选中实时变，换选中的卡片时缩略图跟着换。
   const [composerOpen, setComposerOpen] = useState(false);
@@ -2076,6 +2069,12 @@ export function App() {
       setLightboxLoaded(false);
       setLightbox({ id: node.id, listIds: [node.id] });
     } else if (node.kind === "task") {
+      // P017：草稿生成节点（有节点、没任务）双击 = 就地写词；
+      // 已经有任务的还是打开对话看进度/重试。
+      if (!taskByNodeId.has(node.id)) {
+        setInlineComposer(node.id);
+        return;
+      }
       setChatOpen(true);
     } else {
       setEditorError("");
@@ -2087,7 +2086,7 @@ export function App() {
         body: node.body,
       });
     }
-  }, []);
+  }, [taskByNodeId]);
 
   const patchNodeOptimistic = useCallback(
     (id: string, patch: Partial<CanvasNode>) => {
@@ -2659,57 +2658,43 @@ export function App() {
     setQuickGen({ nodeId, sx: Math.round(anchor.x + 14), sy: Math.round(anchor.y) });
   };
 
-  // P012c → 修复：「点加号 → 图片生成」不再拿标题硬凑提示词直接跑。
-  // 之前是 prompt || body || title，等于没问就替你画一张；现在先弹写词条，写了才发任务。
+  // P017：对着 TapNow 的实际做法改的「图片生成」。
   //
-  // 两种入口共用一套草稿：
-  //   - 点加号（anchor 为 null）：任务卡落在发起节点右边
-  //   - 拖到空白再选图片生成（anchor 为松手点）：任务卡以松手点为中心落位
-  const openSpawnDraft = (
-    fromId: string,
-    sx: number,
-    sy: number,
-    at: { x: number; y: number } | null,
-  ) => {
-    setCreateMenu(null);
-    setQuickGen(null);
-    setSpawnDraft({ fromId, sx, sy, at });
-  };
-
-  // 「图片生成」真正的执行：用户写完提示词、按了 Enter 才走到这里。
-  const fireSpawnImage = async (
+  // 它不再立刻发任务，也不是弹个写词条 —— 而是**先立一个空的生成节点**：
+  // 卡片上写着「点一下写提示词 / 把想参考的图连过来」，上游的线先连好。
+  // 写词（内嵌写词条）→ start_task_from_node → 才真排队。连线就是参考图，连几根吃几张。
+  //
+  // 两种入口共用：
+  //   - 点加号：节点立在发起卡片右侧 +80
+  //   - 拖到空白：节点以松手点为中心
+  const createDraftDownstream = async (
     fromId: string,
     at: { x: number; y: number } | null,
-    prompt: string,
   ) => {
     const boardId = boardIdRef.current;
     const source = nodeById.get(fromId);
-    setSpawnDraft(null);
-    const body = prompt.trim();
-    if (!boardId || !source || !body) return;
+    setCreateMenu(null);
+    setQuickGen(null);
+    if (!boardId || !source) return;
+    const w = 240;
+    const h = 180;
+    const x = at ? at.x - w / 2 : source.x + source.w + 80;
+    const y = at ? at.y - h / 2 : source.y;
     try {
       pushHistory();
-      await api.sendMessage({
+      const { id } = await api.createTaskDraft({
         boardId,
-        body,
-        refNodeIds: [fromId],
-        mode: "image",
-        // 沿用这张图原来的比例，续画/重画都不会突然变形
-        ratio: source.ratio ?? "1:1",
-        count: 1,
-        durationTier: "medium",
-        wake: true,
-        channel: quickChannel,
-        // anchorNodeId 决定连线标签（生成自）；anchorWorld 决定任务卡落位
-        anchorNodeId: fromId,
-        ...(at ? { anchorWorld: at } : {}),
+        x: Math.round(x),
+        y: Math.round(y),
+        connectFromIds: [fromId],
       });
       await invalidateBoard(boardId);
-      await invalidateConversation(boardId);
-      showNotice(at ? "已发起生成,任务卡落在松手的位置" : "已发起生成,任务卡长在它右边");
+      setSelectedIds([id]);
+      setSelectedEdgeId(null);
+      showNotice("生成节点立好了:点它写提示词,别的图也能连过来当参考");
     } catch (error) {
       showNotice(
-        `没发起生成:${error instanceof Error ? error.message : String(error)}`,
+        `没建成生成节点:${error instanceof Error ? error.message : String(error)}`,
         "error",
       );
     }
@@ -2717,8 +2702,7 @@ export function App() {
 
   // P016B P0-3：从节点手柄拖到空白处松手 → 选一个下游类型。
   // 「文本」「上传文件」直接调各自已有的创建入口（它们本来就支持 connectFromIds）；
-  // 「图片生成」不再在这里发任务 —— 先在松手点弹写词条（见 openSpawnDraft / fireSpawnImage），
-  // 用户写了提示词才生成。之前拿标题当提示词直接跑，等于没问就替你画。
+  // 「图片生成」见 createDraftDownstream —— 先立一个空生成节点，写词才排队。
   const spawnDownstream = (
     fromId: string,
     at: { x: number; y: number },
@@ -2732,23 +2716,40 @@ export function App() {
     openFilePicker(false, at, [fromId]);
   };
 
-  // P016B P1-2：节点内嵌写词条提交 —— 以这个节点为参考重画，任务卡长在它右边。
-  // 和卡片加号生成同一套链路，只是提示词来自节点下方那一条输入。
+  // P016B P1-2：节点内嵌写词条提交。
+  //
+  // P017 分叉：草稿生成节点（kind=task 但还没有任务记录）走 start_task_from_node ——
+  // 任务挂在这个节点上，参考图是「连到它身上的线」，不另建一张任务卡；
+  // 其它节点（图片/文本/任务卡）还是原来的「以它为参考新建一张」。
   const submitInline = async (nodeId: string, text: string) => {
     const boardId = boardIdRef.current;
     const node = nodeById.get(nodeId);
     setInlineComposer(null);
     const body = text.trim();
     if (!boardId || !node || !body) return;
+    const ratio = node.ratio ?? "1:1";
     try {
       pushHistory();
+      if (node.kind === "task" && !taskByNodeId.has(node.id)) {
+        await api.startTaskFromNode({
+          boardId,
+          nodeId: node.id,
+          prompt: body,
+          ratio,
+          channel: quickChannel,
+        });
+        await invalidateBoard(boardId);
+        await invalidateConversation(boardId);
+        showNotice("开画了,参考图就是连过来的那几张");
+        return;
+      }
       await api.sendMessage({
         boardId,
         body,
         refNodeIds: [nodeId],
         mode: "image",
         // 沿用这张图当时用的比例，重画才不会突然变形
-        ratio: node.ratio ?? "1:1",
+        ratio,
         count: 1,
         durationTier: "medium",
         wake: true,
@@ -2902,7 +2903,6 @@ export function App() {
           setInlineComposer(null);
           cancelInlineComposer();
         }
-        else if (spawnDraft) setSpawnDraft(null);
         else if (chatOpen && !contextMenu && !addMenu) setChatOpen(false);
         else if (contextMenu) setContextMenu(null);
         else if (addMenu) setAddMenu(null);
@@ -3067,7 +3067,6 @@ export function App() {
     quickGen,
     composerOpen,
     inlineComposer,
-    spawnDraft,
     searchOpen,
     galleryStackId,
     lightbox,
@@ -3167,7 +3166,6 @@ export function App() {
     setPlusMenuOpen(false);
     setQuickGen(null);
     setCreateMenu(null);
-    setSpawnDraft(null);
 
     if (pointersRef.current.size === 2) {
       clearLongPress();
@@ -4087,20 +4085,6 @@ export function App() {
         })()
       : null;
 
-  // P016B 修复：写词条草稿（图片生成）出现在菜单原来的位置，写完才发起任务
-  const spawnDraftTarget = spawnDraft ? nodeById.get(spawnDraft.fromId) : undefined;
-  const spawnDraftPos =
-    spawnDraft && size.width > 0 && size.height > 0
-      ? (() => {
-          const width = 360;
-          return {
-            left: clamp(spawnDraft.sx - 20, 8, Math.max(8, size.width - width - 8)),
-            top: clamp(spawnDraft.sy + 8, 8, Math.max(8, size.height - 96)),
-            width,
-          };
-        })()
-      : null;
-
   const continueFromSelection = (kind: "text" | "image") => {
     if (!selectionBBox) return;
     const atWorld = {
@@ -4329,7 +4313,6 @@ export function App() {
     setPlusMenuOpen(false);
     setCreateMenu(null);
     setInlineComposer(null);
-    setSpawnDraft(null);
     cancelInlineComposer();
     setChecklistOpen(false);
     setConfirmDeleteKey(null);
@@ -5209,27 +5192,6 @@ export function App() {
             />
           )}
 
-          {/* P016B 修复：「图片生成」的写词条 —— 不写提示词就不发任务 */}
-          {spawnDraft && spawnDraftTarget && spawnDraftPos && (
-            <InlineComposer
-              key={`spawn-${spawnDraftTarget.id}`}
-              left={spawnDraftPos.left}
-              top={spawnDraftPos.top}
-              width={spawnDraftPos.width}
-              title={spawnDraftTarget.title}
-              initial={spawnDraftTarget.prompt ?? ""}
-              busy={composerBusy}
-              onCancel={() => setSpawnDraft(null)}
-              onSubmit={(text) =>
-                void fireSpawnImage(spawnDraftTarget.id, spawnDraft.at, text)
-              }
-              onOpenDrawer={() => {
-                setSpawnDraft(null);
-                setChatOpen(true);
-              }}
-            />
-          )}
-
           {hintVisible && boardReady && !boardEmpty && selectedIds.length === 0 && (
             <div className="pointer-events-none absolute bottom-[68px] left-1/2 z-20 w-max max-w-[88%] -translate-x-1/2 rounded-2xl border border-[var(--border)] bg-[rgba(10,18,38,0.85)] px-4 py-2 text-center text-xs leading-relaxed text-[var(--dim)] backdrop-blur sm:bottom-3 sm:rounded-full">
               左侧 + 添加 · 双击空白新建 · 卡片右侧 + 引用它生成 · 左边栏和未晞对话
@@ -5558,8 +5520,19 @@ export function App() {
                               : "var(--dim)",
                           }}
                         >
-                          {task ? TASK_STATUS_META[task.status].label : "任务占位"}
+                          {task ? TASK_STATUS_META[task.status].label : "待写提示词"}
                         </span>
+                        {/* P017：草稿生成节点上直接写词，比打开对话快一步 */}
+                        {!task && (
+                          <button
+                            type="button"
+                            className={toolbarButton}
+                            onClick={() => setInlineComposer(singleSelected.id)}
+                          >
+                            <Icon name="pencil" size={15} />
+                            写提示词
+                          </button>
+                        )}
                         <button
                           type="button"
                           className={toolbarButton}
@@ -5689,7 +5662,7 @@ export function App() {
                   <button
                     type="button"
                     className={menuItem}
-                    onClick={() => openSpawnDraft(srcNode.id, quickGen.sx, quickGen.sy, null)}
+                    onClick={() => void createDraftDownstream(srcNode.id, null)}
                   >
                     <Icon name="image" size={16} />
                     图片生成
@@ -5721,7 +5694,7 @@ export function App() {
                 type="button"
                 className={menuItem}
                 onClick={() =>
-                  openSpawnDraft(createMenu.fromId, createMenu.sx, createMenu.sy, {
+                  void createDraftDownstream(createMenu.fromId, {
                     x: createMenu.wx,
                     y: createMenu.wy,
                   })

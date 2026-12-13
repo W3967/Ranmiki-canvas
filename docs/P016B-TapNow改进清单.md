@@ -426,3 +426,33 @@ cargo test --test data_layer      # 27 passed
 **顺带**：`InlineComposer` 的文案从「重画」改成更通用的「以「X」为参考生成」，两种入口共用。
 
 **验证**：`npm run typecheck` ✅、`npm run build` ✅。
+
+### P017 · 草稿生成节点（2026-12-13，帝君给的 TapNow 录屏）
+
+录屏里 TapNow 的真相：拖线到空白 → **不生成**，先立一个空节点（卡片写着「按住空格和 Agent 说 / 或双击写提示词」），
+四张图的线全汇到它身上 —— **连线就是参考图**。写词、连够了再开画。
+
+这就是「图片生成没写词就跑」的根因：我们少了「草稿节点」这一层。
+
+**后端**（`lib.rs`）
+- `create_task_draft(boardId, x, y, connectFromIds)` → 建一个 `kind=task` 的空节点（标题「图片」），
+  上游连线连好，**不建 GenTask、不排队**。
+- `start_task_from_node(boardId, nodeId, prompt, ratio, channel)` → **入边就是参考图**
+  （`SELECT from_id … ORDER BY rowid`，「连的先后 = 图1、图2…」，和 P0-1 对齐），
+  把提示词写回节点、建 GenTask 挂在这个节点上、排队。同一节点不接受第二次。
+- 核心逻辑抽成 `create_task_draft_in` / `start_task_draft`，测试不用起 Tauri 状态。
+
+**前端**（`App.tsx`）
+- 两个「图片生成」入口（拖到空白 / 点卡片加号）都改成调 `create_task_draft`：
+  拖到空白的以松手点为中心立节点，点加号的立在卡片右侧 +80，**不弹写词条、不发任务**。
+- 草稿节点的空态文案改成：「点一下写提示词 / 把想参考的图连过来当参考」，
+  底下小字「生成节点:连线即参考,写词才开画」（原来是死板的「任务占位节点」）。
+- 单击/双击草稿节点 → 内嵌写词条；提交时 `submitInline` 分叉：
+  草稿节点走 `start_task_from_node`，其它节点仍是「以它为参考新建一张」。
+- 选中草稿节点时工具条显示「待写提示词」+「写提示词」按钮。
+
+**顺带的好处**：写词之前可以随便连图、断图，参考顺序就是连线顺序；生成后结果落在节点原位（已有逻辑），
+草稿卡被结果压住，任务记录挂在同一个节点上，不乱建副本。
+
+**验证**：`npm run typecheck` ✅、`npm run build` ✅、`cargo test --test data_layer` **31 passed**（新增
+`task_draft_takes_incoming_edges_as_reference_order`）。

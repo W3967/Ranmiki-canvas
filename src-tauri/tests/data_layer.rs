@@ -2135,3 +2135,73 @@ fn asset_category_accepts_only_known_values() {
     }
 }
 
+// --- P017：草稿生成节点 -----------------------------------------------------
+
+/// 草稿节点只落节点和连线（不建任务）；写词开跑时，连过来的上游就是参考图，
+/// 顺序按连线先后（和「图1/图2」对齐）；同一个节点不能重复起任务。
+#[test]
+fn task_draft_takes_incoming_edges_as_reference_order() {
+    let dir = tmp_dir("task-draft");
+    let database = Db::open(&dir).unwrap();
+    let board_id = "board-draft";
+    {
+        let conn = database.lock();
+        db::create_board(&conn, board_id, "草稿板", 1).unwrap();
+        db::upsert_node(&conn, &sample_node(board_id, "a", "参考A")).unwrap();
+        db::upsert_node(&conn, &sample_node(board_id, "b", "参考B")).unwrap();
+    }
+
+    // 立草稿：先只连 b
+    let draft_id = {
+        let conn = database.lock();
+        ranmiki_canvas_lib::create_task_draft_in(
+            &conn,
+            board_id,
+            900.0,
+            400.0,
+            &["b".to_string()],
+        )
+        .unwrap()
+    };
+    // 再把 a 连过来 —— 参考顺序应该是 b、a（连的先后）
+    {
+        let conn = database.lock();
+        db::create_edge(&conn, board_id, "a", &draft_id, "参考").unwrap();
+        let (_, tasks) = db::get_conversation(&conn, board_id).unwrap();
+        assert!(tasks.is_empty(), "草稿节点不该建任务");
+        let node = db::get_node(&conn, board_id, &draft_id).unwrap().unwrap();
+        assert_eq!(node.kind, "task");
+        assert_eq!(node.title, "图片");
+        assert!(node.body.is_empty(), "草稿节点提示词是空的");
+        assert_eq!((node.x, node.y), (900.0, 400.0));
+    }
+
+    let task_id = {
+        let conn = database.lock();
+        ranmiki_canvas_lib::start_task_draft(&conn, board_id, &draft_id, "换成冬装", "3:4", None)
+            .unwrap()
+    };
+    {
+        let conn = database.lock();
+        let (_, tasks) = db::get_conversation(&conn, board_id).unwrap();
+        let task = tasks.iter().find(|t| t.id == task_id).expect("任务该建出来");
+        assert_eq!(task.task_node_id.as_deref(), Some(draft_id.as_str()));
+        assert_eq!(
+            task.ref_node_ids,
+            vec!["b".to_string(), "a".to_string()],
+            "入边顺序就是参考图顺序"
+        );
+        assert_eq!(task.ratio.as_deref(), Some("3:4"));
+        assert_eq!(task.status, "pending");
+        let node = db::get_node(&conn, board_id, &draft_id).unwrap().unwrap();
+        assert_eq!(node.body, "换成冬装");
+        assert_eq!(node.prompt.as_deref(), Some("换成冬装"));
+        assert_eq!(node.title, "换成冬装");
+        assert!(
+            ranmiki_canvas_lib::start_task_draft(&conn, board_id, &draft_id, "再来", "1:1", None)
+                .is_err(),
+            "同一个节点不能起第二次"
+        );
+    }
+}
+

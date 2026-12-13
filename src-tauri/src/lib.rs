@@ -951,6 +951,191 @@ fn cancel_task(
     touch_task(&conn, &task_id, board_id.as_deref(), "cancelled")
 }
 
+// --- P017：草稿生成节点（先立节点、后写词、连线即参考）------------------------
+//
+// 对着 TapNow 的实际做法改的：从节点拖到空白处选「图片生成」时，它不会立刻开画，
+// 而是先立一个**空的生成节点**（卡片上写着「按住空格和 Agent 说 / 或双击写提示词」），
+// 再把上游的线连上去。写词、连参考都准备好了，才真的排队。
+
+/// 建一个空的生成节点：只落节点 + 上游连线，**不建任务、不排队**。
+#[tauri::command]
+fn create_task_draft(
+    state: State<AppState>,
+    board_id: String,
+    x: f64,
+    y: f64,
+    connect_from_ids: Vec<String>,
+) -> Result<serde_json::Value, String> {
+    let conn = state.db.lock();
+    let node_id = create_task_draft_in(&conn, &board_id, x, y, &connect_from_ids)?;
+    Ok(serde_json::json!({ "id": node_id }))
+}
+
+/// 命令的核心（抽出来给测试直接调，不用起 Tauri 状态）。
+pub fn create_task_draft_in(
+    conn: &rusqlite::Connection,
+    board_id: &str,
+    x: f64,
+    y: f64,
+    connect_from_ids: &[String],
+) -> Result<String, String> {
+    let max_z: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(z),0) FROM nodes WHERE board_id=?1",
+            rusqlite::params![board_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let node_id = new_id();
+    let node = CanvasNode {
+        id: node_id.clone(),
+        board_id: board_id.to_string(),
+        kind: "task".into(),
+        title: "图片".into(),
+        body: String::new(),
+        status: None,
+        x,
+        y,
+        w: 240.0,
+        h: 180.0,
+        z: max_z + 1,
+        preset_key: None,
+        image_blob_key: None,
+        thumb_blob_key: None,
+        orig_filename: None,
+        mime: None,
+        natural_w: None,
+        natural_h: None,
+        group_id: None,
+        stack_id: None,
+        stack_order: 0,
+        locked: false,
+        pin_color: None,
+        task_id: None,
+        prompt: None,
+        ratio: None,
+        ref_node_ids: vec![],
+        checklist: None,
+        duration_sec: None,
+        poster_blob_key: None,
+        generated_at: None,
+    };
+    db::upsert_node(conn, &node)?;
+    for from in connect_from_ids {
+        db::create_edge(conn, board_id, from, &node_id, "参考")?;
+    }
+    db::touch_board(conn, board_id, now_ms())?;
+    Ok(node_id)
+}
+
+/// 给草稿节点写上提示词并开跑。
+///
+/// **入边的上游就是这次参考图**（连线即参考，按连线写入顺序编号），
+/// 和 P0-1 的「图1/图2」天然对齐：连几根就吃几张，顺序就是连的先后。
+#[tauri::command]
+async fn start_task_from_node(
+    state: State<'_, AppState>,
+    board_id: String,
+    node_id: String,
+    prompt: String,
+    ratio: String,
+    channel: Option<String>,
+    app: tauri::AppHandle,
+) -> Result<serde_json::Value, String> {
+    let prompt = prompt.trim().to_string();
+    if prompt.is_empty() {
+        return Err("还没有提示词".into());
+    }
+    let db = state.db.clone();
+    drop(state);
+
+    let db_for_task = db.clone();
+    let task_id = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let conn = db_for_task.lock();
+        start_task_draft(&conn, &board_id, &node_id, &prompt, &ratio, channel.as_deref())
+    })
+    .await
+    .map_err(|err| format!("起任务被中断: {err}"))??;
+
+    // 真生成在后台线程里跑（和 send_message 一个套路）
+    let db_task = db.clone();
+    let task_id_for_run = task_id.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(err) = crate::queue::run_image_task(&db_task, &task_id_for_run, Some(app)) {
+            eprintln!("[queue] 任务 {task_id_for_run} 执行失败: {err}");
+        }
+    });
+    Ok(serde_json::json!({ "taskId": task_id }))
+}
+
+/// 命令的核心：校验 → 收参考 → 写节点 → 建任务。返回 task_id（排队由命令层做）。
+pub fn start_task_draft(
+    conn: &rusqlite::Connection,
+    board_id: &str,
+    node_id: &str,
+    prompt: &str,
+    ratio: &str,
+    channel: Option<&str>,
+) -> Result<String, String> {
+    use rusqlite::OptionalExtension as _;
+
+    let node = db::get_node(conn, board_id, node_id)?.ok_or_else(|| "节点不存在".to_string())?;
+    if node.kind != "task" {
+        return Err("这个节点不是生成节点".into());
+    }
+    let already: Option<String> = conn
+        .query_row(
+            "SELECT id FROM tasks WHERE board_id=?1 AND task_node_id=?2",
+            rusqlite::params![board_id, node_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if already.is_some() {
+        return Err("这个节点已经生成过了".into());
+    }
+    // 入边即参考：ORDER BY rowid 保证「连的先后 = 图1、图2…」的顺序
+    let refs: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT from_id FROM edges WHERE board_id=?1 AND to_id=?2 ORDER BY rowid")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params![board_id, node_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    let now = now_ms();
+    let title: String = prompt.chars().take(40).collect();
+    let refs_json = serde_json::to_string(&refs).map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE nodes SET body=?1, prompt=?1, title=?2, ratio=?3, ref_node_ids=?4
+         WHERE board_id=?5 AND id=?6",
+        rusqlite::params![prompt, title, ratio, refs_json, board_id, node_id],
+    )
+    .map_err(|e| format!("更新节点失败: {e}"))?;
+    let task = GenTask {
+        id: new_id(),
+        board_id: board_id.to_string(),
+        task_node_id: Some(node_id.to_string()),
+        status: "pending".into(),
+        wake_state: "queued".into(),
+        media_type: "image".into(),
+        ratio: Some(ratio.to_string()),
+        duration_tier: None,
+        count: 1,
+        ref_node_ids: refs,
+        result_node_ids: vec![],
+        error: None,
+        provider: Some(channel.unwrap_or("comfy").to_string()),
+        created_at: now,
+        updated_at: now,
+    };
+    db::upsert_task(conn, &task)?;
+    db::touch_board(conn, board_id, now)?;
+    Ok(task.id)
+}
+
 #[tauri::command]
 async fn retry_task(
     state: State<'_, AppState>,
@@ -1374,6 +1559,9 @@ pub fn run() {
             send_message,
             cancel_task,
             retry_task,
+            // P017：草稿生成节点
+            create_task_draft,
+            start_task_from_node,
             bench_seed,
             seed_preset,
             // P012b：资产库
