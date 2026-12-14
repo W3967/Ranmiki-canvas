@@ -57,6 +57,10 @@ npm run package   # 打包 NSIS 安装包（tauri build）
 每张功能卡的技术方案与验收记录都在 [`docs/`](docs/)，从 P000 到 P022，
 是这个项目真实的开发过程，留作参考。
 
+## 相关项目
+
+- [dsh-workflow-form](https://github.com/W3967/dsh-workflow-form)：把本机 ComfyUI 接进 DeepSeek Harness 的侧栏插件，导入任意 API 格式工作流自动生成参数表单；已收录于 awesome-dsh-plugin 插件市场。
+
 ## License
 
 [MIT](LICENSE)

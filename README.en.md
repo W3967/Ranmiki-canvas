@@ -60,6 +60,10 @@ npm run package   # build the NSIS installer (tauri build)
 The technical plan and acceptance record for every feature card live in [`docs/`](docs/),
 from P000 to P022 — the project's real development history, kept for reference (in Chinese).
 
+## Related projects
+
+- [dsh-workflow-form](https://github.com/W3967/dsh-workflow-form): a DeepSeek Harness sidebar plugin that plugs a local ComfyUI into the harness — import any API-format workflow and get a parameter form generated from the graph. Listed in the awesome-dsh-plugin marketplace.
+
 ## License
 
 [MIT](LICENSE)
