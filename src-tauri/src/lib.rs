@@ -14,6 +14,7 @@ pub mod db;
 pub mod doubao;
 pub mod doubao_app;
 pub mod gc;
+pub mod kling;
 pub mod media;
 pub mod preset;
 pub mod queue;
@@ -267,6 +268,41 @@ fn set_ark_key(state: State<AppState>, key: String) -> Result<(), String> {
 #[tauri::command]
 fn ark_key_configured(state: State<AppState>) -> Result<bool, String> {
     Ok(secrets::ark_configured(&state.db.data_dir))
+}
+
+/// P027：写入可灵 AK+SK。只在 Rust 侧加密落盘，不回传前端。
+#[tauri::command]
+fn set_kling_keys(
+    state: State<AppState>,
+    access_key: String,
+    secret_key: String,
+) -> Result<(), String> {
+    secrets::seal_kling(&state.db.data_dir, &access_key, &secret_key)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct KlingKeyStatus {
+    configured: bool,
+    access_key_hint: Option<String>,
+}
+
+#[tauri::command]
+fn kling_keys_status(state: State<AppState>) -> Result<KlingKeyStatus, String> {
+    let configured = secrets::kling_configured(&state.db.data_dir);
+    Ok(KlingKeyStatus {
+        configured,
+        access_key_hint: if configured {
+            secrets::kling_access_hint(&state.db.data_dir)
+        } else {
+            None
+        },
+    })
+}
+
+#[tauri::command]
+fn clear_kling_keys(state: State<AppState>) -> Result<(), String> {
+    secrets::clear_kling(&state.db.data_dir)
 }
 
 /// P008：设置（默认通道 + 日阈值）。密钥不在这里。
@@ -920,13 +956,11 @@ pub fn enqueue_media_message(
             ref_node_ids: ref_node_ids.to_vec(),
             result_node_ids: vec![],
             error: None,
-            // P007：默认走本机 ComfyUI；前端可指定 doubao。
-            // P024：视频目前只走火山方舟 Seedance，不管抽屉里选的是哪条生图通道。
-            provider: Some(if mode == "video" {
-                "doubao".into()
-            } else {
-                channel.unwrap_or("comfy").to_string()
-            }),
+            // P007：默认走本机 ComfyUI；前端可指定 doubao / kling。
+            // P024 / P027：视频走 Seedance（doubao）或可灵（kling）。
+            provider: Some(video_or_image_provider(mode == "video", channel)),
+            external_task_id: None,
+            external_kind: None,
             created_at: now,
             updated_at: now,
         },
@@ -944,6 +978,17 @@ pub fn enqueue_media_message(
     }))
 }
 
+fn video_or_image_provider(video: bool, channel: Option<&str>) -> String {
+    if video {
+        match channel {
+            Some("kling") => "kling".into(),
+            _ => "doubao".into(),
+        }
+    } else {
+        channel.unwrap_or("comfy").to_string()
+    }
+}
+
 fn touch_task(
     conn: &rusqlite::Connection,
     task_id: &str,
@@ -951,21 +996,41 @@ fn touch_task(
     sql_status: &str,
 ) -> Result<(), String> {
     let now = now_ms();
+    // 取消只改状态；重试（pending）清掉远端任务号，避免拿失败的旧单去续询。
+    let clear_external = sql_status == "pending";
     let n = match board_id {
-        Some(board_id) => conn.execute(
-            &format!(
-                "UPDATE tasks SET status=?2, error=NULL, wake_state='queued', updated_at=?3
-                 WHERE id=?1 AND board_id=?4"
-            ),
-            rusqlite::params![task_id, sql_status, now, board_id],
-        ),
-        None => conn.execute(
-            &format!(
-                "UPDATE tasks SET status=?2, error=NULL, wake_state='queued', updated_at=?3
-                 WHERE id=?1"
-            ),
-            rusqlite::params![task_id, sql_status, now],
-        ),
+        Some(board_id) => {
+            if clear_external {
+                conn.execute(
+                    "UPDATE tasks SET status=?2, error=NULL, wake_state='queued', updated_at=?3,
+                            external_task_id=NULL, external_kind=NULL
+                     WHERE id=?1 AND board_id=?4",
+                    rusqlite::params![task_id, sql_status, now, board_id],
+                )
+            } else {
+                conn.execute(
+                    "UPDATE tasks SET status=?2, error=NULL, wake_state='queued', updated_at=?3
+                     WHERE id=?1 AND board_id=?4",
+                    rusqlite::params![task_id, sql_status, now, board_id],
+                )
+            }
+        }
+        None => {
+            if clear_external {
+                conn.execute(
+                    "UPDATE tasks SET status=?2, error=NULL, wake_state='queued', updated_at=?3,
+                            external_task_id=NULL, external_kind=NULL
+                     WHERE id=?1",
+                    rusqlite::params![task_id, sql_status, now],
+                )
+            } else {
+                conn.execute(
+                    "UPDATE tasks SET status=?2, error=NULL, wake_state='queued', updated_at=?3
+                     WHERE id=?1",
+                    rusqlite::params![task_id, sql_status, now],
+                )
+            }
+        }
     }
     .map_err(|e| e.to_string())?;
     if n == 0 {
@@ -1208,11 +1273,9 @@ pub fn start_task_draft_with_duration(
         ref_node_ids: refs,
         result_node_ids: vec![],
         error: None,
-        provider: Some(if video {
-            "doubao".into()
-        } else {
-            channel.unwrap_or("comfy").to_string()
-        }),
+        provider: Some(video_or_image_provider(video, channel)),
+        external_task_id: None,
+        external_kind: None,
         created_at: now,
         updated_at: now,
     };
@@ -1390,10 +1453,12 @@ async fn channel_status(state: State<'_, AppState>) -> Result<serde_json::Value,
     tauri::async_runtime::spawn_blocking(move || {
         let comfy_online = comfy::is_online(&comfy::ComfyConfig::from_env());
         let ark_ready = secrets::open_ark(&db.data_dir).ok().flatten().is_some();
+        let kling_ready = secrets::open_kling(&db.data_dir).ok().flatten().is_some();
         let app = doubao_app::probe(&doubao_app::DoubaoAppConfig::from_env(&db.data_dir));
         serde_json::json!({
             "comfy": comfy_online,
             "ark": ark_ready,
+            "kling": kling_ready,
             "doubaoApp": app,
         })
     })
@@ -1540,6 +1605,8 @@ pub fn run() {
             secrets::seal_from_env(&data_dir);
             // P007B：豆包（火山方舟）密钥同样处理
             secrets::seal_ark_from_env(&data_dir);
+            // P027：可灵 AK/SK 同样处理
+            secrets::seal_kling_from_env(&data_dir);
             // 启动时清掉回收站里超过 7 天的媒体（P004）
             let pruned = gc::startup_prune(&data_dir);
             if pruned > 0 {
@@ -1620,6 +1687,9 @@ pub fn run() {
             data_stats,
             set_ark_key,
             ark_key_configured,
+            set_kling_keys,
+            kling_keys_status,
+            clear_kling_keys,
             get_settings,
             save_settings,
             usage_stats,

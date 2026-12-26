@@ -164,6 +164,131 @@ pub fn seal_ark_from_env(data_dir: &Path) {
     }
 }
 
+// --- P027：可灵 AK + SK，独立槽位。明文永不回传前端。 -----------------------
+
+fn kling_payload_path(data_dir: &Path) -> PathBuf {
+    secrets_dir(data_dir).join("kling.bin")
+}
+
+pub fn kling_configured(data_dir: &Path) -> bool {
+    kling_payload_path(data_dir).is_file()
+}
+
+/// 封存可灵 Access Key + Secret Key。调用方不得把密钥写进日志。
+pub fn seal_kling(data_dir: &Path, access_key: &str, secret_key: &str) -> Result<(), String> {
+    let access_key = access_key.trim();
+    let secret_key = secret_key.trim();
+    if access_key.is_empty() || secret_key.is_empty() {
+        return Err("可灵 Access Key 和 Secret Key 都要填写".into());
+    }
+    let payload = serde_json::json!({ "ak": access_key, "sk": secret_key }).to_string();
+    seal_named(data_dir, &kling_payload_path(data_dir), &payload)
+}
+
+pub fn open_kling(data_dir: &Path) -> Result<Option<(String, String)>, String> {
+    let Some(text) = open_named(data_dir, &kling_payload_path(data_dir))? else {
+        return Ok(None);
+    };
+    let parsed: serde_json::Value =
+        serde_json::from_str(&text).map_err(|_| "可灵密钥解不开".to_string())?;
+    let ak = parsed
+        .get("ak")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let sk = parsed
+        .get("sk")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if ak.is_empty() || sk.is_empty() {
+        return Err("可灵密钥解不开".into());
+    }
+    Ok(Some((ak, sk)))
+}
+
+/// 只给设置页看的掩码提示，不回传完整 Access Key。
+pub fn kling_access_hint(data_dir: &Path) -> Option<String> {
+    let (ak, _) = open_kling(data_dir).ok().flatten()?;
+    Some(mask_hint(&ak))
+}
+
+pub fn clear_kling(data_dir: &Path) -> Result<(), String> {
+    let path = kling_payload_path(data_dir);
+    if path.is_file() {
+        fs::remove_file(&path).map_err(|e| format!("清除可灵密钥失败: {e}"))?;
+    }
+    Ok(())
+}
+
+/// 启动时读环境变量里的可灵 AK/SK，封存后从进程环境去掉。
+pub fn seal_kling_from_env(data_dir: &Path) {
+    let ak = std::env::var("STAR_CANVAS_KLING_ACCESS_KEY").ok();
+    let sk = std::env::var("STAR_CANVAS_KLING_SECRET_KEY").ok();
+    std::env::remove_var("STAR_CANVAS_KLING_ACCESS_KEY");
+    std::env::remove_var("STAR_CANVAS_KLING_SECRET_KEY");
+    let (Some(ak), Some(sk)) = (ak, sk) else {
+        return;
+    };
+    let ak = ak.trim();
+    let sk = sk.trim();
+    if ak.is_empty() || sk.is_empty() {
+        return;
+    }
+    if let Err(err) = seal_kling(data_dir, ak, sk) {
+        eprintln!("封存可灵密钥失败: {err}");
+    }
+}
+
+fn mask_hint(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    if chars.len() <= 4 {
+        return "****".into();
+    }
+    format!("****{}", chars[chars.len() - 4..].iter().collect::<String>())
+}
+
+fn seal_named(data_dir: &Path, path: &Path, key: &str) -> Result<(), String> {
+    fs::create_dir_all(secrets_dir(data_dir)).map_err(|e| format!("建密钥目录失败: {e}"))?;
+    let wrap = load_or_create_wrap(data_dir)?;
+    let mut nonce = [0u8; 12];
+    getrandom::getrandom(&mut nonce).map_err(|e| format!("生成随机数失败: {e}"))?;
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(&wrap));
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce), key.as_bytes())
+        .map_err(|_| "加密密钥失败".to_string())?;
+    let mut blob = Vec::with_capacity(PAYLOAD_MAGIC.len() + nonce.len() + ciphertext.len());
+    blob.extend_from_slice(PAYLOAD_MAGIC);
+    blob.extend_from_slice(&nonce);
+    blob.extend_from_slice(&ciphertext);
+    let tmp = path.with_extension("bin.importing");
+    fs::write(&tmp, &blob).map_err(|e| format!("写密钥失败: {e}"))?;
+    if path.exists() {
+        fs::remove_file(path).map_err(|e| format!("替换密钥失败: {e}"))?;
+    }
+    fs::rename(&tmp, path).map_err(|e| format!("替换密钥失败: {e}"))?;
+    Ok(())
+}
+
+fn open_named(data_dir: &Path, path: &Path) -> Result<Option<String>, String> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let blob = fs::read(path).map_err(|e| format!("读密钥失败: {e}"))?;
+    if blob.len() < PAYLOAD_MAGIC.len() + 12 || !blob.starts_with(PAYLOAD_MAGIC) {
+        return Err("密钥文件损坏".into());
+    }
+    let rest = &blob[PAYLOAD_MAGIC.len()..];
+    let (nonce, ciphertext) = rest.split_at(12);
+    let wrap = load_or_create_wrap(data_dir)?;
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(&wrap));
+    let plain = cipher
+        .decrypt(Nonce::from_slice(nonce), ciphertext)
+        .map_err(|_| "密钥解不开".to_string())?;
+    let text = String::from_utf8(plain).map_err(|_| "密钥解不开".to_string())?;
+    Ok(Some(text))
+}
+
 fn load_or_create_wrap(data_dir: &Path) -> Result<[u8; 32], String> {
     let path = wrap_path(data_dir);
     if path.is_file() {

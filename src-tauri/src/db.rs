@@ -163,6 +163,14 @@ CREATE INDEX idx_templates_created ON templates(created_at);
     r#"
 ALTER TABLE assets ADD COLUMN category TEXT NOT NULL DEFAULT '';
 "#,
+    // ---- v6：可灵远端任务号（P027）----
+    //
+    // 异步通道创建成功后立刻记下远端 task_id 和端点种类，重启后续询，
+    // 避免重新提交造成重复计费。
+    r#"
+ALTER TABLE tasks ADD COLUMN external_task_id TEXT;
+ALTER TABLE tasks ADD COLUMN external_kind TEXT;
+"#,
 ];
 
 /// 连接包在 Arc 里，命令可以把它交给工作线程，不必占着主线程。
@@ -385,9 +393,15 @@ pub struct GenTask {
     pub ref_node_ids: Vec<String>,
     pub result_node_ids: Vec<String>,
     pub error: Option<String>,
-    /// 生图通道：comfy / dashscope；P007B 起还有 doubao / gemini
+    /// 生图通道：comfy / dashscope；P007B 起还有 doubao / gemini；P027 起还有 kling
     #[serde(default)]
     pub provider: Option<String>,
+    /// P027：远端任务号（可灵 task_id）。重启后续询用，不回传密钥。
+    #[serde(default)]
+    pub external_task_id: Option<String>,
+    /// P027：远端端点种类 kling_image / kling_text2video / kling_image2video
+    #[serde(default)]
+    pub external_kind: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -725,15 +739,18 @@ pub fn upsert_group(conn: &Connection, g: &CanvasGroup) -> Result<(), String> {
 pub fn upsert_task(conn: &Connection, t: &GenTask) -> Result<(), String> {
     conn.execute(
         "INSERT INTO tasks (id, board_id, task_node_id, status, wake_state, media_type,
-            ratio, duration_tier, count, ref_node_ids, result_node_ids, error, created_at, updated_at, provider)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+            ratio, duration_tier, count, ref_node_ids, result_node_ids, error, created_at, updated_at, provider,
+            external_task_id, external_kind)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
          ON CONFLICT(id) DO UPDATE SET status=excluded.status, wake_state=excluded.wake_state,
             task_node_id=excluded.task_node_id, result_node_ids=excluded.result_node_ids,
-            error=excluded.error, updated_at=excluded.updated_at, provider=excluded.provider",
+            error=excluded.error, updated_at=excluded.updated_at, provider=excluded.provider,
+            external_task_id=excluded.external_task_id, external_kind=excluded.external_kind",
         params![
             t.id, t.board_id, t.task_node_id, t.status, t.wake_state, t.media_type,
             t.ratio, t.duration_tier, t.count, enc(&t.ref_node_ids),
-            enc(&t.result_node_ids), t.error, t.created_at, t.updated_at, t.provider
+            enc(&t.result_node_ids), t.error, t.created_at, t.updated_at, t.provider,
+            t.external_task_id, t.external_kind
         ],
     )
     .map_err(|e| format!("写任务失败: {e}"))?;
@@ -1166,7 +1183,8 @@ pub fn get_conversation(conn: &Connection, board_id: &str) -> Result<(Vec<ChatMe
     let mut tstmt = conn
         .prepare(
             "SELECT id, board_id, task_node_id, status, wake_state, media_type, ratio,
-                    duration_tier, count, ref_node_ids, result_node_ids, error, created_at, updated_at, provider
+                    duration_tier, count, ref_node_ids, result_node_ids, error, created_at, updated_at, provider,
+                    external_task_id, external_kind
              FROM tasks WHERE board_id=?1 ORDER BY created_at ASC",
         )
         .map_err(|e| e.to_string())?;
@@ -1188,6 +1206,8 @@ pub fn get_conversation(conn: &Connection, board_id: &str) -> Result<(Vec<ChatMe
                 created_at: r.get(12)?,
                 updated_at: r.get(13)?,
                 provider: r.get(14)?,
+                external_task_id: r.get(15)?,
+                external_kind: r.get(16)?,
             })
         })
         .map_err(|e| e.to_string())?
@@ -1254,7 +1274,8 @@ pub fn blob_keys_in_use(
 // --- P007：生图任务 ---------------------------------------------------------
 
 const TASK_COLS: &str = "id, board_id, task_node_id, status, wake_state, media_type, ratio,
-    duration_tier, count, ref_node_ids, result_node_ids, error, created_at, updated_at, provider";
+    duration_tier, count, ref_node_ids, result_node_ids, error, created_at, updated_at, provider,
+    external_task_id, external_kind";
 
 fn map_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<GenTask> {
     Ok(GenTask {
@@ -1273,7 +1294,30 @@ fn map_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<GenTask> {
         created_at: r.get(12)?,
         updated_at: r.get(13)?,
         provider: r.get(14)?,
+        external_task_id: r.get(15)?,
+        external_kind: r.get(16)?,
     })
+}
+
+pub fn set_task_external(
+    conn: &Connection,
+    task_id: &str,
+    kind: &str,
+    remote_id: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE tasks SET external_kind=?2, external_task_id=?3, updated_at=?4 WHERE id=?1",
+        params![task_id, kind, remote_id, now_ms_for_task()],
+    )
+    .map_err(|e| format!("写远端任务号失败: {e}"))?;
+    Ok(())
+}
+
+fn now_ms_for_task() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 pub fn get_task(conn: &Connection, task_id: &str) -> Result<Option<GenTask>, String> {

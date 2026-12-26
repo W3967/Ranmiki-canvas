@@ -64,8 +64,8 @@ fn migration_creates_six_tables_with_expected_columns() {
 
     assert_eq!(
         database.schema_version().unwrap(),
-        5,
-        "应迁移到 v5（P016B P2 给资产加了分类列）"
+        6,
+        "应迁移到 v6（P027 给任务加了远端任务号）"
     );
 
     let conn = database.lock();
@@ -74,7 +74,7 @@ fn migration_creates_six_tables_with_expected_columns() {
         ("nodes", 31),
         ("edges", 5),
         ("groups", 9),
-        ("tasks", 18),
+        ("tasks", 20),
         ("messages", 8),
         ("assets", 10),
         ("templates", 7),
@@ -191,7 +191,7 @@ fn reopen_after_restart_keeps_data() {
     let database = Db::open(&dir).unwrap();
     // 注意顺序：schema_version() 内部会 lock()，必须先查完再拿 conn，
     // 否则同一线程对 std::sync::Mutex 重入 lock = 死锁（P002 第一次跑就挂在这）。
-    assert_eq!(database.schema_version().unwrap(), 5);
+    assert_eq!(database.schema_version().unwrap(), 6);
     let conn = database.lock();
     let data = db::get_board_data(&conn, "board-r").unwrap();
     assert_eq!(data.board.title, "重启测试");
@@ -890,6 +890,8 @@ fn preset_reimport_replaces_canvas_keeps_conversation_and_rejects_bad_zip() {
                 result_node_ids: vec![],
                 error: None,
                 provider: Some("comfy".into()),
+                external_task_id: None,
+                external_kind: None,
                 created_at: 1,
                 updated_at: 1,
             },
@@ -1171,6 +1173,8 @@ fn task_row(board_id: &str, id: &str) -> GenTask {
         result_node_ids: vec![],
         error: None,
         provider: Some("comfy".into()),
+        external_task_id: None,
+        external_kind: None,
         created_at: 1,
         updated_at: 1,
     }
@@ -2237,6 +2241,8 @@ fn result_lands_right_of_task_card_not_on_it() {
         result_node_ids: vec![],
         error: None,
         provider: Some("comfy".into()),
+        external_task_id: None,
+        external_kind: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -3656,5 +3662,660 @@ fn import_board_rejects_invalid_archives_without_residue() {
     assert_import_rejected_clean(&database, &dir, &traversal);
     assert!(!dir.join("..").join("escape.txt").exists());
     assert!(!dir.join("escape.txt").exists());
+}
+
+// --- P027：可灵官方生成通道 ------------------------------------------------
+
+const KLING_AK: &str = "kling-ak-fixture-not-real";
+const KLING_SK: &str = "kling-sk-fixture-not-real";
+
+fn kling_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+struct KlingEnvGuard;
+
+impl Drop for KlingEnvGuard {
+    fn drop(&mut self) {
+        std::env::remove_var("STAR_CANVAS_KLING_BASE_URL");
+        std::env::remove_var("STAR_CANVAS_KLING_POLL_MS");
+        std::env::remove_var("STAR_CANVAS_KLING_TIMEOUT_MS");
+        std::env::remove_var("STAR_CANVAS_KLING_IMAGE_MODEL");
+        std::env::remove_var("STAR_CANVAS_KLING_VIDEO_MODEL");
+        std::env::remove_var("STAR_CANVAS_KLING_VIDEO_MODE");
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MockKlingMode {
+    ImageOk,
+    ImageHtml,
+    ImageFailed,
+    VideoTextOk,
+    VideoImageOk,
+    VideoHold,
+    VideoResume,
+}
+
+struct MockKling {
+    base: String,
+    last_create_path: std::sync::Arc<std::sync::Mutex<String>>,
+    last_create_body: std::sync::Arc<std::sync::Mutex<String>>,
+    last_auth: std::sync::Arc<std::sync::Mutex<String>>,
+    create_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    poll_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    cdn_had_auth: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn http_header(req: &str, name: &str) -> Option<String> {
+    let needle = format!("{}:", name.to_ascii_lowercase());
+    for line in req.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix(&needle) {
+            let raw = &line[line.len() - rest.len()..];
+            return Some(raw.trim().to_string());
+        }
+    }
+    None
+}
+
+fn spawn_kling(mode: MockKlingMode) -> MockKling {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let last_create_path = Arc::new(Mutex::new(String::new()));
+    let last_create_body = Arc::new(Mutex::new(String::new()));
+    let last_auth = Arc::new(Mutex::new(String::new()));
+    let create_count = Arc::new(AtomicUsize::new(0));
+    let poll_count = Arc::new(AtomicUsize::new(0));
+    let cdn_had_auth = Arc::new(AtomicBool::new(false));
+    let path_bg = last_create_path.clone();
+    let body_bg = last_create_body.clone();
+    let auth_bg = last_auth.clone();
+    let create_bg = create_count.clone();
+    let poll_bg = poll_count.clone();
+    let cdn_bg = cdn_had_auth.clone();
+    let base = format!("http://127.0.0.1:{port}");
+    let base_bg = base.clone();
+
+    std::thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let Ok(mut sock) = incoming else { continue };
+            let req = read_http(&mut sock);
+            let path = http_path(&req);
+            let method = req
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().next())
+                .unwrap_or("GET");
+            if let Some(auth) = http_header(&req, "Authorization") {
+                *auth_bg.lock().unwrap() = auth;
+            }
+
+            if path.starts_with("/cdn/") {
+                if http_header(&req, "Authorization").is_some() {
+                    cdn_bg.store(true, Ordering::SeqCst);
+                }
+                if path.contains("bad") || matches!(mode, MockKlingMode::ImageHtml) {
+                    write_http_text(
+                        &mut sock,
+                        200,
+                        "<html><body>not an image kling-ak-fixture-not-real</body></html>",
+                    );
+                } else if path.ends_with(".mp4") {
+                    write_http_bytes(&mut sock, 200, &sample_mp4());
+                } else {
+                    write_http_bytes(&mut sock, 200, &sample_png_pixels(16, 12));
+                }
+                continue;
+            }
+
+            if method == "POST"
+                && (path == "/v1/images/generations"
+                    || path == "/v1/videos/text2video"
+                    || path == "/v1/videos/image2video")
+            {
+                create_bg.fetch_add(1, Ordering::SeqCst);
+                *path_bg.lock().unwrap() = path.clone();
+                *body_bg.lock().unwrap() = http_body(&req).to_string();
+                write_http_text(
+                    &mut sock,
+                    200,
+                    r#"{"code":0,"message":"SUCCEED","data":{"task_id":"kling-task-p027","task_status":"submitted"}}"#,
+                );
+                continue;
+            }
+
+            if method == "GET"
+                && (path.starts_with("/v1/images/generations/")
+                    || path.starts_with("/v1/videos/text2video/")
+                    || path.starts_with("/v1/videos/image2video/"))
+            {
+                let n = poll_bg.fetch_add(1, Ordering::SeqCst);
+                let payload = match mode {
+                    MockKlingMode::ImageFailed => format!(
+                        r#"{{"code":0,"data":{{"task_id":"kling-task-p027","task_status":"failed","task_status_msg":"mock image failed {KLING_AK} {KLING_SK}"}}}}"#
+                    ),
+                    MockKlingMode::VideoHold => {
+                        r#"{"code":0,"data":{"task_id":"kling-task-p027","task_status":"processing"}}"#
+                            .to_string()
+                    }
+                    MockKlingMode::VideoResume => format!(
+                        r#"{{"code":0,"data":{{"task_id":"kling-task-p027","task_status":"succeed","task_result":{{"videos":[{{"url":"{base_bg}/cdn/out.mp4","duration":"10"}}]}}}}}}"#
+                    ),
+                    MockKlingMode::VideoTextOk | MockKlingMode::VideoImageOk => {
+                        if n == 0 {
+                            r#"{"code":0,"data":{"task_id":"kling-task-p027","task_status":"submitted"}}"#
+                                .to_string()
+                        } else if n == 1 {
+                            r#"{"code":0,"data":{"task_id":"kling-task-p027","task_status":"processing"}}"#
+                                .to_string()
+                        } else {
+                            format!(
+                                r#"{{"code":0,"data":{{"task_id":"kling-task-p027","task_status":"succeed","task_result":{{"videos":[{{"url":"{base_bg}/cdn/out.mp4","duration":"10"}}]}}}}}}"#
+                            )
+                        }
+                    }
+                    MockKlingMode::ImageOk | MockKlingMode::ImageHtml => {
+                        if n == 0 {
+                            r#"{"code":0,"data":{"task_id":"kling-task-p027","task_status":"submitted"}}"#
+                                .to_string()
+                        } else if n == 1 {
+                            r#"{"code":0,"data":{"task_id":"kling-task-p027","task_status":"processing"}}"#
+                                .to_string()
+                        } else {
+                            let body = body_bg.lock().unwrap().clone();
+                            let n_images = serde_json::from_str::<serde_json::Value>(&body)
+                                .ok()
+                                .and_then(|v| v.get("n").and_then(|n| n.as_i64()))
+                                .unwrap_or(1)
+                                .clamp(1, 8);
+                            let images: Vec<String> = (0..n_images)
+                                .map(|i| {
+                                    format!(
+                                        r#"{{"url":"{base_bg}/cdn/out-{i}.png"}}"#
+                                    )
+                                })
+                                .collect();
+                            format!(
+                                r#"{{"code":0,"data":{{"task_id":"kling-task-p027","task_status":"succeed","task_result":{{"images":[{}]}}}}}}"#,
+                                images.join(",")
+                            )
+                        }
+                    }
+                };
+                write_http_text(&mut sock, 200, &payload);
+                continue;
+            }
+
+            write_http_text(&mut sock, 404, r#"{"code":404,"message":"not found"}"#);
+        }
+    });
+
+    MockKling {
+        base,
+        last_create_path,
+        last_create_body,
+        last_auth,
+        create_count,
+        poll_count,
+        cdn_had_auth,
+    }
+}
+
+fn with_kling_mock<T>(mode: MockKlingMode, f: impl FnOnce(&MockKling) -> T) -> T {
+    let _lock = kling_test_lock();
+    let mock = spawn_kling(mode);
+    std::env::set_var("STAR_CANVAS_KLING_BASE_URL", &mock.base);
+    std::env::set_var("STAR_CANVAS_KLING_POLL_MS", "20");
+    std::env::set_var("STAR_CANVAS_KLING_TIMEOUT_MS", "8000");
+    std::env::set_var("STAR_CANVAS_KLING_IMAGE_MODEL", "kling-v2-1");
+    std::env::set_var("STAR_CANVAS_KLING_VIDEO_MODEL", "kling-v2-6");
+    std::env::set_var("STAR_CANVAS_KLING_VIDEO_MODE", "std");
+    let _env = KlingEnvGuard;
+    f(&mock)
+}
+
+fn enqueue_kling_image(
+    database: &Db,
+    board_id: &str,
+    prompt: &str,
+    refs: &[String],
+    count: i64,
+    ratio: &str,
+) -> (String, String) {
+    let enqueued = ranmiki_canvas_lib::enqueue_media_message(
+        database,
+        board_id,
+        prompt,
+        refs,
+        "image",
+        ratio,
+        count,
+        "medium",
+        Some("kling"),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    (
+        enqueued["taskId"].as_str().unwrap().to_string(),
+        enqueued["taskNodeId"].as_str().unwrap().to_string(),
+    )
+}
+
+fn assert_kling_jwt(auth: &str) {
+    let token = auth
+        .strip_prefix("Bearer ")
+        .unwrap_or_else(|| panic!("Authorization 应是 Bearer JWT: {auth}"));
+    let payload = ranmiki_canvas_lib::kling::verify_jwt(token, KLING_SK).expect("JWT 应能验签");
+    assert_eq!(payload["iss"], KLING_AK);
+    let exp = payload["exp"].as_u64().expect("exp 应是秒");
+    let nbf = payload["nbf"].as_u64().expect("nbf 应是秒");
+    let now = ranmiki_canvas_lib::kling::now_unix_secs();
+    assert!(exp > now, "exp 应在未来");
+    assert!(nbf <= now, "nbf 应不晚于现在");
+    assert!(exp - nbf >= 1800, "exp/nbf 应按 1800 秒窗口");
+    assert!(exp < 10_000_000_000, "exp 必须是 Unix 秒而不是毫秒");
+}
+
+#[test]
+fn kling_hs256_jwt_and_secret_redaction() {
+    let digest = ranmiki_canvas_lib::kling::sha256(b"abc");
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        hex,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+
+    let now = 1_700_000_000u64;
+    let jwt = ranmiki_canvas_lib::kling::sign_jwt(KLING_AK, KLING_SK, now);
+    let payload = ranmiki_canvas_lib::kling::verify_jwt(&jwt, KLING_SK).unwrap();
+    assert_eq!(payload["iss"], KLING_AK);
+    assert_eq!(payload["exp"], now + 1800);
+    assert_eq!(payload["nbf"], now - 5);
+    assert!(ranmiki_canvas_lib::kling::verify_jwt(&jwt, "wrong-secret").is_err());
+
+    let keys = ranmiki_canvas_lib::kling::KlingKeys {
+        access_key: KLING_AK.into(),
+        secret_key: KLING_SK.into(),
+    };
+    let leaked = format!("失败 {KLING_AK} {KLING_SK} Bearer {jwt}");
+    let redacted = ranmiki_canvas_lib::kling::redact_all(&keys, Some(&jwt), &leaked);
+    assert!(!redacted.contains(KLING_AK), "{redacted}");
+    assert!(!redacted.contains(KLING_SK), "{redacted}");
+    assert!(!redacted.contains(&jwt), "{redacted}");
+}
+
+#[test]
+fn kling_keys_are_sealed_and_roundtrip_without_plaintext() {
+    let dir = tmp_dir("kling-seal");
+    ranmiki_canvas_lib::secrets::seal_kling(&dir, KLING_AK, KLING_SK).unwrap();
+    let stored = fs::read(dir.join("secrets").join("kling.bin")).unwrap();
+    assert!(
+        !stored.windows(KLING_AK.len()).any(|w| w == KLING_AK.as_bytes()),
+        "密文文件里不能出现明文 Access Key"
+    );
+    assert!(
+        !stored.windows(KLING_SK.len()).any(|w| w == KLING_SK.as_bytes()),
+        "密文文件里不能出现明文 Secret Key"
+    );
+    let opened = ranmiki_canvas_lib::secrets::open_kling(&dir).unwrap().unwrap();
+    assert_eq!(opened.0, KLING_AK);
+    assert_eq!(opened.1, KLING_SK);
+    let hint = ranmiki_canvas_lib::secrets::kling_access_hint(&dir).unwrap();
+    assert!(hint.starts_with("****"));
+    assert!(!hint.contains(KLING_AK));
+    ranmiki_canvas_lib::secrets::clear_kling(&dir).unwrap();
+    assert!(!ranmiki_canvas_lib::secrets::kling_configured(&dir));
+}
+
+#[test]
+fn kling_text_to_image_polls_and_lands_nodes() {
+    with_kling_mock(MockKlingMode::ImageOk, |mock| {
+        let dir = tmp_dir("kling-img-ok");
+        let database = Db::open(&dir).unwrap();
+        ranmiki_canvas_lib::secrets::seal_kling(&dir, KLING_AK, KLING_SK).unwrap();
+        let board_id = "board-kling-img";
+        {
+            let conn = database.lock();
+            db::create_board(&conn, board_id, "可灵生图", 1).unwrap();
+        }
+        let (task_id, _) = enqueue_kling_image(&database, board_id, "星空裙", &[], 2, "16:9");
+        ranmiki_canvas_lib::queue::run_image_task(&database, &task_id, None).unwrap();
+
+        let body = mock.last_create_body.lock().unwrap().clone();
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["model_name"], "kling-v2-1");
+        assert_eq!(parsed["n"], 2);
+        assert_eq!(parsed["aspect_ratio"], "16:9");
+        assert_eq!(parsed["resolution"], "1k");
+        assert!(parsed.get("image").is_none());
+        assert_eq!(mock.last_create_path.lock().unwrap().as_str(), "/v1/images/generations");
+        assert_kling_jwt(&mock.last_auth.lock().unwrap());
+        assert!(!mock.cdn_had_auth.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(mock.poll_count.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+
+        let conn = database.lock();
+        let task = db::get_task(&conn, &task_id).unwrap().unwrap();
+        assert_eq!(task.status, "completed");
+        assert_eq!(task.provider.as_deref(), Some("kling"));
+        assert_eq!(task.external_kind.as_deref(), Some("kling_image"));
+        assert_eq!(task.external_task_id.as_deref(), Some("kling-task-p027"));
+        drop(conn);
+        let nodes = result_nodes(&database, board_id, &task_id);
+        assert_eq!(nodes.len(), 2);
+        for node in nodes {
+            let key = node.image_blob_key.clone().unwrap();
+            let bytes = fs::read(database.data_dir.join("media").join(&key)).unwrap();
+            assert!(ranmiki_canvas_lib::kling::looks_like_image(&bytes));
+            assert!(node.thumb_blob_key.is_some(), "生图结果要有缩略图");
+        }
+    });
+}
+
+#[test]
+fn kling_ref_image_sends_raw_base64_without_data_prefix() {
+    with_kling_mock(MockKlingMode::ImageOk, |mock| {
+        let dir = tmp_dir("kling-img-ref");
+        let database = Db::open(&dir).unwrap();
+        ranmiki_canvas_lib::secrets::seal_kling(&dir, KLING_AK, KLING_SK).unwrap();
+        let board_id = "board-kling-ref";
+        {
+            let conn = database.lock();
+            db::create_board(&conn, board_id, "参考生图", 1).unwrap();
+            db::upsert_node(&conn, &sample_node(board_id, "ref-s1", "参考S1")).unwrap();
+        }
+        write_ref_png(&database, board_id, "ref-s1");
+        let (task_id, _) =
+            enqueue_kling_image(&database, board_id, "按图1重画", &["ref-s1".into()], 1, "1:1");
+        ranmiki_canvas_lib::queue::run_image_task(&database, &task_id, None).unwrap();
+
+        let body = mock.last_create_body.lock().unwrap().clone();
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let image = parsed["image"].as_str().expect("参考图应写入 image");
+        assert!(
+            !image.starts_with("data:"),
+            "可灵参考图必须是裸 Base64，不能带 data: 前缀: {image}"
+        );
+        assert!(image.len() > 20);
+        let conn = database.lock();
+        let task = db::get_task(&conn, &task_id).unwrap().unwrap();
+        assert_eq!(task.status, "completed");
+    });
+}
+
+#[test]
+fn kling_image_html_download_rolls_back() {
+    with_kling_mock(MockKlingMode::ImageHtml, |_mock| {
+        let dir = tmp_dir("kling-img-html");
+        let database = Db::open(&dir).unwrap();
+        ranmiki_canvas_lib::secrets::seal_kling(&dir, KLING_AK, KLING_SK).unwrap();
+        let board_id = "board-kling-html";
+        {
+            let conn = database.lock();
+            db::create_board(&conn, board_id, "假图", 1).unwrap();
+        }
+        let (task_id, task_node_id) =
+            enqueue_kling_image(&database, board_id, "下载到网页", &[], 1, "1:1");
+        ranmiki_canvas_lib::queue::run_image_task(&database, &task_id, None).unwrap();
+        let conn = database.lock();
+        let task = db::get_task(&conn, &task_id).unwrap().unwrap();
+        assert_eq!(task.status, "failed");
+        let err = task.error.clone().unwrap_or_default();
+        assert!(!err.contains(KLING_AK) && !err.contains(KLING_SK), "{err}");
+        drop(conn);
+        assert!(result_nodes(&database, board_id, &task_id).is_empty());
+        let leftovers: Vec<_> = media_files_for_board(&database, board_id)
+            .into_iter()
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("gen-")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "失败后不能留下结果媒体: {leftovers:?}");
+        let conn = database.lock();
+        let data = db::get_board_data(&conn, board_id).unwrap();
+        assert_eq!(data.nodes.len(), 1);
+        assert_eq!(data.nodes[0].id, task_node_id);
+    });
+}
+
+#[test]
+fn kling_image_failed_redacts_keys() {
+    with_kling_mock(MockKlingMode::ImageFailed, |_mock| {
+        let dir = tmp_dir("kling-img-fail");
+        let database = Db::open(&dir).unwrap();
+        ranmiki_canvas_lib::secrets::seal_kling(&dir, KLING_AK, KLING_SK).unwrap();
+        let board_id = "board-kling-fail";
+        {
+            let conn = database.lock();
+            db::create_board(&conn, board_id, "失败", 1).unwrap();
+        }
+        let (task_id, _) = enqueue_kling_image(&database, board_id, "会失败", &[], 1, "1:1");
+        ranmiki_canvas_lib::queue::run_image_task(&database, &task_id, None).unwrap();
+        let conn = database.lock();
+        let task = db::get_task(&conn, &task_id).unwrap().unwrap();
+        assert_eq!(task.status, "failed");
+        let err = task.error.clone().unwrap_or_default();
+        assert!(!err.contains(KLING_AK) && !err.contains(KLING_SK), "{err}");
+        assert!(err.contains("mock image failed"), "{err}");
+    });
+}
+
+#[test]
+fn kling_text2video_lands_video_node() {
+    with_kling_mock(MockKlingMode::VideoTextOk, |mock| {
+        let dir = tmp_dir("kling-t2v");
+        let database = Db::open(&dir).unwrap();
+        ranmiki_canvas_lib::secrets::seal_kling(&dir, KLING_AK, KLING_SK).unwrap();
+        let board_id = "board-kling-t2v";
+        {
+            let conn = database.lock();
+            db::create_board(&conn, board_id, "文生视频", 1).unwrap();
+        }
+        let (task_id, _) = enqueue_video(
+            &database,
+            board_id,
+            "星空裙转身",
+            &[],
+            "9:16",
+            "medium",
+            Some("kling"),
+        );
+        ranmiki_canvas_lib::queue::run_image_task(&database, &task_id, None).unwrap();
+
+        assert_eq!(
+            mock.last_create_path.lock().unwrap().as_str(),
+            "/v1/videos/text2video"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&mock.last_create_body.lock().unwrap()).unwrap();
+        assert_eq!(parsed["model_name"], "kling-v2-6");
+        assert_eq!(parsed["duration"], "10");
+        assert_eq!(parsed["mode"], "std");
+        assert_eq!(parsed["aspect_ratio"], "9:16");
+        assert_kling_jwt(&mock.last_auth.lock().unwrap());
+        assert!(!mock.cdn_had_auth.load(std::sync::atomic::Ordering::SeqCst));
+
+        let conn = database.lock();
+        let task = db::get_task(&conn, &task_id).unwrap().unwrap();
+        assert_eq!(task.status, "completed");
+        assert_eq!(task.provider.as_deref(), Some("kling"));
+        assert_eq!(task.external_kind.as_deref(), Some("kling_text2video"));
+        drop(conn);
+        let nodes = video_result_nodes(&database, board_id, &task_id);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].kind, "video");
+        let key = nodes[0].image_blob_key.clone().unwrap();
+        assert!(key.ends_with(".mp4"), "{key}");
+        let bytes = fs::read(database.data_dir.join("media").join(&key)).unwrap();
+        assert!(ranmiki_canvas_lib::seedance::looks_like_video(&bytes));
+    });
+}
+
+#[test]
+fn kling_image2video_sends_raw_base64_image_and_tail() {
+    with_kling_mock(MockKlingMode::VideoImageOk, |mock| {
+        let dir = tmp_dir("kling-i2v");
+        let database = Db::open(&dir).unwrap();
+        ranmiki_canvas_lib::secrets::seal_kling(&dir, KLING_AK, KLING_SK).unwrap();
+        let board_id = "board-kling-i2v";
+        {
+            let conn = database.lock();
+            db::create_board(&conn, board_id, "图生视频", 1).unwrap();
+            db::upsert_node(&conn, &sample_node(board_id, "ref-a", "图A")).unwrap();
+            db::upsert_node(&conn, &sample_node(board_id, "ref-b", "图B")).unwrap();
+        }
+        let dir_media = database.data_dir.join("media").join(board_id);
+        fs::create_dir_all(&dir_media).unwrap();
+        fs::write(dir_media.join("ref-a.png"), sample_png_pixels(32, 24)).unwrap();
+        fs::write(dir_media.join("ref-b.png"), sample_png_pixels(20, 28)).unwrap();
+
+        let (task_id, _) = enqueue_video(
+            &database,
+            board_id,
+            "图1走到图2",
+            &["ref-a".into(), "ref-b".into()],
+            "16:9",
+            "short",
+            Some("kling"),
+        );
+        ranmiki_canvas_lib::queue::run_image_task(&database, &task_id, None).unwrap();
+
+        assert_eq!(
+            mock.last_create_path.lock().unwrap().as_str(),
+            "/v1/videos/image2video"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&mock.last_create_body.lock().unwrap()).unwrap();
+        let image = parsed["image"].as_str().unwrap();
+        let tail = parsed["image_tail"].as_str().unwrap();
+        assert!(!image.starts_with("data:"), "{image}");
+        assert!(!tail.starts_with("data:"), "{tail}");
+        assert_ne!(image, tail);
+        assert_eq!(parsed["duration"], "5");
+        let conn = database.lock();
+        let task = db::get_task(&conn, &task_id).unwrap().unwrap();
+        assert_eq!(task.status, "completed");
+        assert_eq!(task.external_kind.as_deref(), Some("kling_image2video"));
+    });
+}
+
+#[test]
+fn kling_cancel_during_polling_writes_nothing() {
+    with_kling_mock(MockKlingMode::VideoHold, |_mock| {
+        let dir = tmp_dir("kling-cancel");
+        let database = Db::open(&dir).unwrap();
+        ranmiki_canvas_lib::secrets::seal_kling(&dir, KLING_AK, KLING_SK).unwrap();
+        let board_id = "board-kling-cancel";
+        {
+            let conn = database.lock();
+            db::create_board(&conn, board_id, "取消", 1).unwrap();
+        }
+        let (task_id, _) = enqueue_video(
+            &database,
+            board_id,
+            "取消轮询",
+            &[],
+            "16:9",
+            "medium",
+            Some("kling"),
+        );
+        let db_bg = database.clone();
+        let task_bg = task_id.clone();
+        let handle = std::thread::spawn(move || {
+            ranmiki_canvas_lib::queue::run_image_task(&db_bg, &task_bg, None)
+        });
+
+        let started = std::time::Instant::now();
+        loop {
+            let status = {
+                let conn = database.lock();
+                db::get_task(&conn, &task_id)
+                    .unwrap()
+                    .map(|task| task.status)
+                    .unwrap_or_default()
+            };
+            if status == "generating" || started.elapsed() > std::time::Duration::from_secs(3) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        {
+            let conn = database.lock();
+            let mut task = db::get_task(&conn, &task_id).unwrap().unwrap();
+            task.status = "cancelled".into();
+            db::upsert_task(&conn, &task).unwrap();
+        }
+        handle.join().unwrap().unwrap();
+
+        let conn = database.lock();
+        let task = db::get_task(&conn, &task_id).unwrap().unwrap();
+        assert_eq!(task.status, "cancelled");
+        assert!(task.result_node_ids.is_empty());
+        drop(conn);
+        assert!(video_result_nodes(&database, board_id, &task_id).is_empty());
+    });
+}
+
+#[test]
+fn kling_restart_resumes_existing_remote_task_without_recreate() {
+    with_kling_mock(MockKlingMode::VideoResume, |mock| {
+        let dir = tmp_dir("kling-resume");
+        let database = Db::open(&dir).unwrap();
+        ranmiki_canvas_lib::secrets::seal_kling(&dir, KLING_AK, KLING_SK).unwrap();
+        let board_id = "board-kling-resume";
+        {
+            let conn = database.lock();
+            db::create_board(&conn, board_id, "续询", 1).unwrap();
+        }
+        let (task_id, _) = enqueue_video(
+            &database,
+            board_id,
+            "重启后续询",
+            &[],
+            "16:9",
+            "medium",
+            Some("kling"),
+        );
+        {
+            let conn = database.lock();
+            let mut task = db::get_task(&conn, &task_id).unwrap().unwrap();
+            task.status = "generating".into();
+            task.external_task_id = Some("kling-task-p027".into());
+            task.external_kind = Some("kling_text2video".into());
+            db::upsert_task(&conn, &task).unwrap();
+        }
+        ranmiki_canvas_lib::queue::run_image_task(&database, &task_id, None).unwrap();
+
+        assert_eq!(
+            mock.create_count.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "重启续询不能重新创建远端任务"
+        );
+        assert!(mock.poll_count.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        let conn = database.lock();
+        let task = db::get_task(&conn, &task_id).unwrap().unwrap();
+        assert_eq!(task.status, "completed");
+        drop(conn);
+        assert_eq!(video_result_nodes(&database, board_id, &task_id).len(), 1);
+    });
+}
+
+#[test]
+fn kling_downloaded_bytes_must_look_like_image_or_video() {
+    assert!(!ranmiki_canvas_lib::kling::looks_like_image(b""));
+    assert!(!ranmiki_canvas_lib::kling::looks_like_image(
+        b"<html><body>403 Forbidden</body></html>"
+    ));
+    assert!(ranmiki_canvas_lib::kling::looks_like_image(&sample_png_pixels(8, 8)));
 }
 

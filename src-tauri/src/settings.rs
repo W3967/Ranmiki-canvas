@@ -23,6 +23,18 @@ pub struct Settings {
     /// P024：Seedance 视频模型 ID。空 = 用环境变量或内置默认值。
     #[serde(default)]
     pub ark_video_model: Option<String>,
+    /// P027：可灵 API 基址。空 = 环境变量或北京默认。
+    #[serde(default)]
+    pub kling_base_url: Option<String>,
+    /// P027：可灵生图模型。空 = 环境变量或 kling-v2-1。
+    #[serde(default)]
+    pub kling_image_model: Option<String>,
+    /// P027：可灵视频模型。空 = 环境变量或 kling-v2-6。
+    #[serde(default)]
+    pub kling_video_model: Option<String>,
+    /// P027：可灵视频模式 std / pro。空 = std。
+    #[serde(default)]
+    pub kling_video_mode: Option<String>,
 }
 
 fn default_channel() -> String {
@@ -40,6 +52,10 @@ impl Default for Settings {
             daily_budget: default_budget(),
             sidebar_collapsed: false,
             ark_video_model: None,
+            kling_base_url: None,
+            kling_image_model: None,
+            kling_video_model: None,
+            kling_video_mode: None,
         }
     }
 }

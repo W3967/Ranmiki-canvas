@@ -41,7 +41,11 @@ import {
 import { PRESET_ASSETS } from "./presets";
 import { SettingsPanel } from "./SettingsPanel";
 import { Sidebar } from "./Sidebar";
-import { QuickComposer, type QuickComposerChannel } from "./QuickComposer";
+import {
+  QuickComposer,
+  type QuickComposerChannel,
+  type QuickComposerVideoChannel,
+} from "./QuickComposer";
 import { InlineComposer } from "./InlineComposer";
 import { GeneratingOverlay } from "./lib/GeneratingOverlay";
 import { ASSET_DRAG_TYPE } from "./lib/assetDrag";
@@ -1413,6 +1417,7 @@ export function App() {
   // 输入条里的通道：默认跟设置走，用户在输入条里点过就以手动为准
   const [quickChannel, setQuickChannel] = useState<QuickComposerChannel>("comfy");
   const [quickChannelTouched, setQuickChannelTouched] = useState(false);
+  const [quickVideoChannel, setQuickVideoChannel] = useState<QuickComposerVideoChannel>("doubao");
   // P015-②：输入条里的风格标签（提交时作为后缀并进提示词）
   const [quickStyle, setQuickStyle] = useState("none");
   // P024：空格输入条也能切视频；时长/比例和对话抽屉同一套档位。
@@ -1449,8 +1454,9 @@ export function App() {
   useEffect(() => {
     if (quickChannelTouched) return;
     const saved = settingsQuery.data?.defaultChannel;
-    if (saved === "comfy" || saved === "doubao" || saved === "doubao-app") {
+    if (saved === "comfy" || saved === "doubao" || saved === "doubao-app" || saved === "kling") {
       setQuickChannel(saved);
+      if (saved === "kling") setQuickVideoChannel("kling");
     }
   }, [settingsQuery.data, quickChannelTouched]);
 
@@ -2792,7 +2798,7 @@ export function App() {
           prompt: body,
           ratio,
           count: 1,
-          channel: video ? "doubao" : quickChannel,
+          channel: video ? quickVideoChannel : quickChannel,
           durationTier: video ? durationTier : undefined,
         });
         await invalidateBoard(boardId);
@@ -2810,7 +2816,7 @@ export function App() {
         count: 1,
         durationTier: video ? durationTier : "medium",
         wake: true,
-        channel: video ? "doubao" : quickChannel,
+        channel: video ? quickVideoChannel : quickChannel,
         anchorNodeId: nodeId,
       });
       await invalidateBoard(boardId);
@@ -2884,7 +2890,7 @@ export function App() {
         count: 1,
         durationTier: quickMode === "video" ? quickDuration : "medium",
         wake: true,
-        channel: quickMode === "video" ? "doubao" : quickChannel,
+        channel: quickMode === "video" ? quickVideoChannel : quickChannel,
         anchorNodeId: anchorId,
       });
       await invalidateBoard(boardId);
@@ -5332,6 +5338,8 @@ export function App() {
               setQuickChannel(next);
               setQuickChannelTouched(true);
             }}
+            videoChannel={quickVideoChannel}
+            onVideoChannelChange={setQuickVideoChannel}
             style={quickStyle}
             onStyleChange={setQuickStyle}
             onEnhance={(brief) => api.enhancePrompt(brief)}

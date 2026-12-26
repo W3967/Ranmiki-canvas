@@ -396,6 +396,7 @@ export function createMockApi(): StarCanvasApi {
       return {
         comfy: false,
         ark: false,
+        kling: false,
         doubaoApp: { port: 0, running: false, chatPage: false, exe: null },
       };
     },
@@ -864,7 +865,16 @@ export function createMockApi(): StarCanvasApi {
 
     // --- P008：mock 只保证接口形状，不做真实统计 ---------------------------
     async getSettings() {
-      return { defaultChannel: "comfy", dailyBudget: 5, sidebarCollapsed: false, arkVideoModel: null };
+      return {
+        defaultChannel: "comfy",
+        dailyBudget: 5,
+        sidebarCollapsed: false,
+        arkVideoModel: null,
+        klingBaseUrl: null,
+        klingImageModel: null,
+        klingVideoModel: null,
+        klingVideoMode: null,
+      };
     },
     async saveSettings() {
       return { ok: true as const };
@@ -892,6 +902,15 @@ export function createMockApi(): StarCanvasApi {
     },
     async arkKeyConfigured() {
       return false;
+    },
+    async setKlingKeys() {
+      return { ok: true as const };
+    },
+    async klingKeysStatus() {
+      return { configured: false, accessKeyHint: null };
+    },
+    async clearKlingKeys() {
+      return { ok: true as const };
     },
     async saveOriginalTo() {
       return { ok: true as const };

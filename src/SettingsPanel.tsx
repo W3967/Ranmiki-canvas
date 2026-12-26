@@ -19,6 +19,7 @@ const CHANNELS = [
     label: "豆包客户端",
     hint: "驱动本机豆包电脑版，用你的会员权益/免费额度；客户端要开着",
   },
+  { value: "kling", label: "可灵", hint: "可灵官方 API，生图和视频都能走" },
 ] as const;
 
 function chip(active: boolean) {
@@ -40,8 +41,14 @@ export function SettingsPanel({
   const [tab, setTab] = useState<Tab>("settings");
   const [deepseekDraft, setDeepseekDraft] = useState("");
   const [arkDraft, setArkDraft] = useState("");
+  const [klingAkDraft, setKlingAkDraft] = useState("");
+  const [klingSkDraft, setKlingSkDraft] = useState("");
   const [budgetDraft, setBudgetDraft] = useState("");
   const [videoModelDraft, setVideoModelDraft] = useState("");
+  const [klingBaseDraft, setKlingBaseDraft] = useState("");
+  const [klingImageModelDraft, setKlingImageModelDraft] = useState("");
+  const [klingVideoModelDraft, setKlingVideoModelDraft] = useState("");
+  const [klingVideoModeDraft, setKlingVideoModeDraft] = useState("std");
   const [notice, setNotice] = useState<string | null>(null);
   const queryClient = useQueryClient();
 
@@ -62,6 +69,7 @@ export function SettingsPanel({
     queryFn: async () => ({
       deepseek: await api.deepseekKeyConfigured(),
       ark: await api.arkKeyConfigured(),
+      kling: await api.klingKeysStatus(),
     }),
     enabled: open,
   });
@@ -71,6 +79,10 @@ export function SettingsPanel({
     if (open && settingsQuery.data) {
       setBudgetDraft(String(settingsQuery.data.dailyBudget));
       setVideoModelDraft(settingsQuery.data.arkVideoModel ?? "");
+      setKlingBaseDraft(settingsQuery.data.klingBaseUrl ?? "");
+      setKlingImageModelDraft(settingsQuery.data.klingImageModel ?? "");
+      setKlingVideoModelDraft(settingsQuery.data.klingVideoModel ?? "");
+      setKlingVideoModeDraft(settingsQuery.data.klingVideoMode === "pro" ? "pro" : "std");
     }
   }, [open, settingsQuery.data]);
 
@@ -81,6 +93,10 @@ export function SettingsPanel({
         dailyBudget: 5,
         sidebarCollapsed: false,
         arkVideoModel: null,
+        klingBaseUrl: null,
+        klingImageModel: null,
+        klingVideoModel: null,
+        klingVideoMode: null,
       };
       return api.saveSettings({ ...base, ...patch });
     },
@@ -98,6 +114,7 @@ export function SettingsPanel({
     },
     onSuccess: (_r, input) => {
       void queryClient.invalidateQueries({ queryKey: ["key-status"] });
+      void queryClient.invalidateQueries({ queryKey: ["channel-status"] });
       if (input.kind === "deepseek") setDeepseekDraft("");
       else setArkDraft("");
       setNotice(`${input.kind === "deepseek" ? "DeepSeek" : "豆包"}密钥已封存`);
@@ -105,6 +122,37 @@ export function SettingsPanel({
     },
     onError: (err: Error) => {
       setNotice(`写入失败：${err.message}`);
+      setTimeout(() => setNotice(null), 3000);
+    },
+  });
+
+  const klingKeyMutation = useMutation({
+    mutationFn: async (input: { accessKey: string; secretKey: string }) =>
+      api.setKlingKeys(input.accessKey, input.secretKey),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["key-status"] });
+      void queryClient.invalidateQueries({ queryKey: ["channel-status"] });
+      setKlingAkDraft("");
+      setKlingSkDraft("");
+      setNotice("可灵密钥已封存");
+      setTimeout(() => setNotice(null), 2000);
+    },
+    onError: (err: Error) => {
+      setNotice(`写入失败：${err.message}`);
+      setTimeout(() => setNotice(null), 3000);
+    },
+  });
+
+  const klingClearMutation = useMutation({
+    mutationFn: async () => api.clearKlingKeys(),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["key-status"] });
+      void queryClient.invalidateQueries({ queryKey: ["channel-status"] });
+      setNotice("可灵密钥已清除");
+      setTimeout(() => setNotice(null), 2000);
+    },
+    onError: (err: Error) => {
+      setNotice(`清除失败：${err.message}`);
       setTimeout(() => setNotice(null), 3000);
     },
   });
@@ -314,6 +362,118 @@ export function SettingsPanel({
                 >
                   保存
                 </button>
+              </div>
+            </section>
+
+            <section>
+              <div className="text-[11.5px] text-[var(--dim)]">
+                可灵 Access Key / Secret Key
+                <span className="ml-1.5">
+                  {keysQuery.data?.kling.configured
+                    ? `（已配置${keysQuery.data.kling.accessKeyHint ? ` ${keysQuery.data.kling.accessKeyHint}` : ""}）`
+                    : "（未配置）"}
+                </span>
+              </div>
+              <div className="mt-1.5 flex flex-col gap-2">
+                <input
+                  type="password"
+                  value={klingAkDraft}
+                  onChange={(e) => setKlingAkDraft(e.target.value)}
+                  placeholder="Access Key"
+                  className="rounded-lg bg-white/[0.06] px-2.5 py-1.5 text-[12px] text-[var(--text)] outline-none focus:bg-white/[0.1]"
+                  aria-label="可灵 Access Key"
+                />
+                <input
+                  type="password"
+                  value={klingSkDraft}
+                  onChange={(e) => setKlingSkDraft(e.target.value)}
+                  placeholder="Secret Key"
+                  className="rounded-lg bg-white/[0.06] px-2.5 py-1.5 text-[12px] text-[var(--text)] outline-none focus:bg-white/[0.1]"
+                  aria-label="可灵 Secret Key"
+                />
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    className={chip(false)}
+                    disabled={!klingAkDraft.trim() || !klingSkDraft.trim()}
+                    onClick={() =>
+                      klingKeyMutation.mutate({
+                        accessKey: klingAkDraft.trim(),
+                        secretKey: klingSkDraft.trim(),
+                      })
+                    }
+                  >
+                    保存
+                  </button>
+                  <button
+                    type="button"
+                    className={chip(false)}
+                    disabled={!keysQuery.data?.kling.configured}
+                    onClick={() => klingClearMutation.mutate()}
+                  >
+                    清除
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            <section>
+              <div className="text-[11.5px] text-[var(--dim)]">可灵接口与模型</div>
+              <div className="mt-1.5 flex flex-col gap-2">
+                <input
+                  type="text"
+                  value={klingBaseDraft}
+                  onChange={(e) => setKlingBaseDraft(e.target.value)}
+                  placeholder="https://api-beijing.klingai.com"
+                  className="rounded-lg bg-white/[0.06] px-2.5 py-1.5 text-[12px] text-[var(--text)] outline-none focus:bg-white/[0.1]"
+                  aria-label="可灵 Base URL"
+                />
+                <input
+                  type="text"
+                  value={klingImageModelDraft}
+                  onChange={(e) => setKlingImageModelDraft(e.target.value)}
+                  placeholder="kling-v2-1"
+                  className="rounded-lg bg-white/[0.06] px-2.5 py-1.5 text-[12px] text-[var(--text)] outline-none focus:bg-white/[0.1]"
+                  aria-label="可灵生图模型"
+                />
+                <input
+                  type="text"
+                  value={klingVideoModelDraft}
+                  onChange={(e) => setKlingVideoModelDraft(e.target.value)}
+                  placeholder="kling-v2-6"
+                  className="rounded-lg bg-white/[0.06] px-2.5 py-1.5 text-[12px] text-[var(--text)] outline-none focus:bg-white/[0.1]"
+                  aria-label="可灵视频模型"
+                />
+                <div className="flex flex-wrap gap-1.5">
+                  {(["std", "pro"] as const).map((mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      aria-pressed={klingVideoModeDraft === mode}
+                      className={chip(klingVideoModeDraft === mode)}
+                      onClick={() => setKlingVideoModeDraft(mode)}
+                    >
+                      {mode === "std" ? "标准 std" : "高品质 pro"}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  className={chip(false)}
+                  onClick={() =>
+                    saveMutation.mutate({
+                      klingBaseUrl: klingBaseDraft.trim() || null,
+                      klingImageModel: klingImageModelDraft.trim() || null,
+                      klingVideoModel: klingVideoModelDraft.trim() || null,
+                      klingVideoMode: klingVideoModeDraft === "pro" ? "pro" : "std",
+                    })
+                  }
+                >
+                  保存可灵配置
+                </button>
+              </div>
+              <div className="mt-1 text-[11px] text-[var(--dim)]">
+                留空则用环境变量，再没有就用北京默认基址和内置型号。海外可填 https://api-singapore.klingai.com。
               </div>
             </section>
 

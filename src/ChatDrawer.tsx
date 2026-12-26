@@ -81,12 +81,45 @@ const CHANNELS = [
     cost: "吃客户端额度",
     hint: "用本机豆包客户端的会员权益/免费额度",
   },
+  {
+    value: "kling",
+    label: "可灵",
+    capability: "可灵官方 · 1K/2K",
+    cost: "按张计费",
+    hint: "可灵官方 API，按张计费",
+  },
 ] as const;
 
-const CHANNEL_LABELS: Record<"comfy" | "doubao" | "doubao-app", string> = {
+const VIDEO_CHANNELS = [
+  {
+    value: "doubao",
+    label: "Seedance",
+    capability: "火山方舟 · 按秒",
+    cost: "按秒计费",
+    hint: "火山方舟 Seedance，按秒计费",
+  },
+  {
+    value: "kling",
+    label: "可灵",
+    capability: "可灵官方 · 按秒",
+    cost: "按秒计费",
+    hint: "可灵官方视频，按秒计费",
+  },
+] as const;
+
+type ImageChannel = "comfy" | "doubao" | "doubao-app" | "kling";
+type VideoChannel = "doubao" | "kling";
+
+const CHANNEL_LABELS: Record<ImageChannel, string> = {
   comfy: "本机 ComfyUI",
   doubao: "豆包 API",
   "doubao-app": "豆包客户端",
+  kling: "可灵",
+};
+
+const VIDEO_CHANNEL_LABELS: Record<VideoChannel, string> = {
+  doubao: "Seedance",
+  kling: "可灵",
 };
 
 export const TASK_STATUS_META: Record<
@@ -226,7 +259,8 @@ export function ChatDrawer({
   const [paramsOpen, setParamsOpen] = useState(false);
   // P007B：生图通道。本机 ComfyUI 零费用；豆包走火山方舟（按张计费）。
   // P014：豆包客户端走本机客户端权益/免费额度。
-  const [channel, setChannel] = useState<"comfy" | "doubao" | "doubao-app">("comfy");
+  const [channel, setChannel] = useState<ImageChannel>("comfy");
+  const [videoChannel, setVideoChannel] = useState<VideoChannel>("doubao");
   // 默认通道以「设置」里的为准 —— 早先这里写死 "comfy"，导致设置里选了豆包也不生效。
   // 用户在抽屉里手动点过之后就以手动选择为准，不再被设置覆盖。
   const [channelTouched, setChannelTouched] = useState(false);
@@ -245,8 +279,9 @@ export function ChatDrawer({
   useEffect(() => {
     if (channelTouched) return;
     const saved = settingsQuery.data?.defaultChannel;
-    if (saved === "comfy" || saved === "doubao" || saved === "doubao-app") {
+    if (saved === "comfy" || saved === "doubao" || saved === "doubao-app" || saved === "kling") {
       setChannel(saved);
+      if (saved === "kling") setVideoChannel("kling");
     }
   }, [settingsQuery.data, channelTouched]);
   const [text, setText] = useState("");
@@ -306,8 +341,7 @@ export function ChatDrawer({
           count,
           durationTier,
           wake: true,
-          // 视频目前只走火山方舟 Seedance；生图通道选择不影响视频任务。
-          channel: mode === "video" ? "doubao" : channel,
+          channel: mode === "video" ? videoChannel : channel,
         })
         .then((result) => ({ ...result, boardId: targetBoardId }));
     },
@@ -574,11 +608,12 @@ export function ChatDrawer({
   };
 
   // P016B P2：通道可用性 —— null 表示还没探到，别急着显示「不可用」
-  const channelReady = (value: "comfy" | "doubao" | "doubao-app"): boolean | null => {
+  const channelReady = (value: ImageChannel | VideoChannel): boolean | null => {
     const data = channelStatusQuery.data;
     if (!data) return null;
     if (value === "comfy") return data.comfy;
     if (value === "doubao") return data.ark;
+    if (value === "kling") return data.kling;
     return data.doubaoApp.running;
   };
 
@@ -948,15 +983,15 @@ export function ChatDrawer({
               <span className="min-w-0 flex-1 truncate">
                 {mode === "image"
                   ? `${ratio} · ${count} 张 · ${CHANNEL_LABELS[channel]}`
-                  : `${ratio} · ${DURATIONS.find((d) => d.value === durationTier)?.label ?? ""} · 豆包 API`}
+                  : `${ratio} · ${DURATIONS.find((d) => d.value === durationTier)?.label ?? ""} · ${VIDEO_CHANNEL_LABELS[videoChannel]}`}
               </span>
               {/* P016B P1-7：这张图花不花钱，生成前就写在按钮旁边 */}
               {mode === "image" && (
                 <span
                   className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium leading-none"
                   style={{
-                    color: channel === "doubao" ? "#f2c572" : "#8fd0a8",
-                    border: `1px solid ${channel === "doubao" ? "rgba(242,197,114,0.55)" : "rgba(143,208,168,0.55)"}`,
+                    color: channel === "doubao" || channel === "kling" ? "#f2c572" : "#8fd0a8",
+                    border: `1px solid ${channel === "doubao" || channel === "kling" ? "rgba(242,197,114,0.55)" : "rgba(143,208,168,0.55)"}`,
                   }}
                   title={CHANNELS.find((c) => c.value === channel)?.hint}
                 >
@@ -1020,9 +1055,62 @@ export function ChatDrawer({
                   </div>
                 )}
                 {mode === "video" && (
-                  <p className="text-[11px] leading-relaxed text-[var(--dim)]">
-                    视频走豆包（火山方舟）API，按秒计费；本机 ComfyUI 和豆包客户端还没有视频通道
-                  </p>
+                  <div className="space-y-1">
+                    <div className="text-[11.5px] text-[var(--dim)]">通道</div>
+                    {VIDEO_CHANNELS.map((opt) => {
+                      const ready = channelReady(opt.value);
+                      const active = videoChannel === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          aria-pressed={active}
+                          aria-label={`视频通道 ${opt.label}`}
+                          title={opt.hint}
+                          className={`flex w-full items-center gap-2 rounded-lg border px-2 py-1.5 text-left transition-colors ${
+                            active
+                              ? "border-[var(--accent)] bg-[rgba(242,197,114,0.10)]"
+                              : "border-transparent hover:bg-white/[0.06]"
+                          }`}
+                          onClick={() => setVideoChannel(opt.value)}
+                        >
+                          <span
+                            className="h-1.5 w-1.5 shrink-0 rounded-full"
+                            style={{
+                              background:
+                                ready === null ? "var(--dim)" : ready ? "#8fd0a8" : "#f0a294",
+                            }}
+                          />
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-[12.5px] text-[var(--text)]">
+                              {opt.label}
+                            </span>
+                            <span className="block truncate text-[10.5px] text-[var(--dim)]">
+                              {opt.capability} ·{" "}
+                              {ready === null ? "探测中" : ready ? "可用" : "不可用"}
+                            </span>
+                          </span>
+                          <span
+                            className="shrink-0 rounded-full border px-1.5 py-0.5 text-[9.5px] leading-none"
+                            style={{
+                              color: "#f2c572",
+                              borderColor: "rgba(242,197,114,0.5)",
+                            }}
+                          >
+                            {opt.cost}
+                          </span>
+                          {active && (
+                            <span className="shrink-0 text-[var(--accent)]">
+                              <CIcon name="check" size={13} />
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                    <p className="text-[11px] leading-relaxed text-[var(--dim)]">
+                      视频走 Seedance 或可灵官方 API，按秒计费；本机 ComfyUI 和豆包客户端还没有视频通道
+                    </p>
+                  </div>
                 )}
                 {mode === "image" && (
                   <div className="space-y-1">
@@ -1078,9 +1166,9 @@ export function ChatDrawer({
                           <span
                             className="shrink-0 rounded-full border px-1.5 py-0.5 text-[9.5px] leading-none"
                             style={{
-                              color: opt.value === "doubao" ? "#f2c572" : "#8fd0a8",
+                              color: opt.value === "doubao" || opt.value === "kling" ? "#f2c572" : "#8fd0a8",
                               borderColor:
-                                opt.value === "doubao"
+                                opt.value === "doubao" || opt.value === "kling"
                                   ? "rgba(242,197,114,0.5)"
                                   : "rgba(143,208,168,0.5)",
                             }}

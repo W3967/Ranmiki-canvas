@@ -240,7 +240,7 @@ pub fn run_image_task(
         let ratio = task.ratio.clone().unwrap_or_else(|| "1:1".into());
         let seed = (now_ms() % 1_000_000) as i64;
         let count = comfy::clamp_count(task.count);
-        // 通道分派：comfy（本机）与 doubao（火山方舟）。
+        // 通道分派：comfy（本机）、doubao（火山方舟）、kling（可灵官方）。
         // dashscope 待接；gemini 在 P007B 的后续。
         let provider = task.provider.as_deref().unwrap_or("comfy");
         let images: Vec<(Vec<u8>, String)> = match provider {
@@ -286,9 +286,32 @@ pub fn run_image_task(
                     .map(|img| (img.bytes, img.mime))
                     .collect()
             }
+            "kling" => {
+                let config = crate::kling::KlingConfig::from_env_and_dir(&db.data_dir);
+                let req = crate::kling::KlingImageRequest {
+                    prompt: with_ref_slot_hint(&prompt, refs.len()),
+                    ratio: ratio.clone(),
+                    ref_images: refs.clone(),
+                    count: task.count,
+                };
+                let persist = |kind: &str, remote_id: &str| {
+                    persist_external(db, task_id, kind, remote_id)
+                };
+                crate::kling::generate_images_with_cancel(
+                    &db.data_dir,
+                    &config,
+                    &req,
+                    task.external_task_id.as_deref(),
+                    &persist,
+                    &|| task_is_cancelled(db, task_id),
+                )?
+                .into_iter()
+                .map(|img| (img.bytes, img.mime))
+                .collect()
+            }
             other => {
                 return Err(format!(
-                    "生图通道 {other} 还没接上（现在支持 comfy / doubao / doubao-app）"
+                    "生图通道 {other} 还没接上（现在支持 comfy / doubao / doubao-app / kling）"
                 ))
             }
         };
@@ -476,9 +499,13 @@ fn land_result_node(
     Ok(node_id)
 }
 
+fn persist_external(db: &Db, task_id: &str, kind: &str, remote_id: &str) -> Result<(), String> {
+    let conn = db.lock();
+    db::set_task_external(&conn, task_id, kind, remote_id)
+}
+
 /// 跑一个视频任务。和图片任务同一套状态机：generating → 落节点 → completed / failed。
-/// 视频目前只走豆包（火山方舟）Seedance；ComfyUI / 豆包客户端还没有视频通道，
-/// 这里直接改走 doubao，不假装本机也能出视频。
+/// P024 走豆包 Seedance；P027 起 provider=kling 走可灵官方视频。
 fn run_video_task(
     db: &Db,
     task_id: &str,
@@ -499,7 +526,7 @@ fn run_video_task(
         return Ok(());
     }
 
-    let result = (|| -> Result<crate::seedance::SeedanceVideo, String> {
+    let result = (|| -> Result<(Vec<u8>, String, f64), String> {
         let refs = collect_ref_images(db, &task.board_id, &task.ref_node_ids)?;
         let prompt = {
             let conn = db.lock();
@@ -520,24 +547,49 @@ fn run_video_task(
             .duration_tier
             .clone()
             .unwrap_or_else(|| "medium".into());
-        let config = crate::seedance::SeedanceConfig::from_env_and_dir(&db.data_dir);
-        let req = crate::seedance::SeedanceRequest {
-            prompt: with_ref_slot_hint(&prompt, refs.len()),
-            ratio,
-            ref_images: refs,
-            duration_tier,
-        };
-        crate::seedance::generate_with_cancel(&db.data_dir, &config, &req, &|| {
-            task_is_cancelled(db, task_id)
-        })
+        let prompt = with_ref_slot_hint(&prompt, refs.len());
+        if task.provider.as_deref() == Some("kling") {
+            let config = crate::kling::KlingConfig::from_env_and_dir(&db.data_dir);
+            let req = crate::kling::KlingVideoRequest {
+                prompt,
+                ratio,
+                ref_images: refs,
+                duration_tier,
+            };
+            let persist = |kind: &str, remote_id: &str| {
+                persist_external(db, task_id, kind, remote_id)
+            };
+            let video = crate::kling::generate_video_with_cancel(
+                &db.data_dir,
+                &config,
+                &req,
+                task.external_kind.as_deref(),
+                task.external_task_id.as_deref(),
+                &persist,
+                &|| task_is_cancelled(db, task_id),
+            )?;
+            Ok((video.bytes, video.mime, video.duration_sec))
+        } else {
+            let config = crate::seedance::SeedanceConfig::from_env_and_dir(&db.data_dir);
+            let req = crate::seedance::SeedanceRequest {
+                prompt,
+                ratio,
+                ref_images: refs,
+                duration_tier,
+            };
+            let video = crate::seedance::generate_with_cancel(&db.data_dir, &config, &req, &|| {
+                task_is_cancelled(db, task_id)
+            })?;
+            Ok((video.bytes, video.mime, video.duration_sec))
+        }
     })();
 
     match result {
-        Ok(video) => {
+        Ok((bytes, mime, duration_sec)) => {
             if task_is_cancelled(db, task_id) {
                 return Ok(());
             }
-            match land_video_result_node(db, &task, &video.bytes, &video.mime, video.duration_sec) {
+            match land_video_result_node(db, &task, &bytes, &mime, duration_sec) {
                 Ok(node_id) => {
                     if task_is_cancelled(db, task_id) {
                         rollback_result_nodes(db, &task.board_id, &[node_id]);
@@ -579,7 +631,11 @@ fn land_video_result_node(
     let original_key = media::save_original(&db.data_dir, &task.board_id, &node_id, &ext, bytes)?;
 
     let ratio = task.ratio.clone().unwrap_or_else(|| "16:9".into());
-    let (natural_w, natural_h) = crate::seedance::size_for_ratio(&ratio);
+    let (natural_w, natural_h) = if task.provider.as_deref() == Some("kling") {
+        crate::kling::size_for_video_ratio(&ratio)
+    } else {
+        crate::seedance::size_for_ratio(&ratio)
+    };
     let (w, media_h) = fit_size(natural_w, natural_h, 420.0, 600.0);
     let h = media_h + 34.0;
     let (base_x, base_y, max_z) = result_anchor(db, &task.board_id, task);

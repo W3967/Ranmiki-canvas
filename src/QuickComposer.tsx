@@ -19,12 +19,20 @@ export interface QuickComposerRef {
 }
 
 /** 生图通道（和对话抽屉同一套值）。 */
-export type QuickComposerChannel = "comfy" | "doubao" | "doubao-app";
+export type QuickComposerChannel = "comfy" | "doubao" | "doubao-app" | "kling";
+/** 视频通道：Seedance 或可灵。 */
+export type QuickComposerVideoChannel = "doubao" | "kling";
 
 export const QUICK_CHANNELS: { value: QuickComposerChannel; label: string; hint: string }[] = [
   { value: "comfy", label: "ComfyUI", hint: "本机 ComfyUI，零费用" },
   { value: "doubao", label: "豆包 API", hint: "火山方舟，按张计费" },
   { value: "doubao-app", label: "豆包客户端", hint: "用本机客户端权益/免费额度" },
+  { value: "kling", label: "可灵", hint: "可灵官方 API，按张/按秒计费" },
+];
+
+export const QUICK_VIDEO_CHANNELS: { value: QuickComposerVideoChannel; label: string; hint: string }[] = [
+  { value: "doubao", label: "Seedance", hint: "火山方舟 Seedance，按秒计费" },
+  { value: "kling", label: "可灵", hint: "可灵官方视频，按秒计费" },
 ];
 
 export interface QuickComposerProps {
@@ -35,6 +43,8 @@ export interface QuickComposerProps {
   /** 当前通道；在输入条里能直接切 */
   channel: QuickComposerChannel;
   onChannelChange: (channel: QuickComposerChannel) => void;
+  videoChannel: QuickComposerVideoChannel;
+  onVideoChannelChange: (channel: QuickComposerVideoChannel) => void;
   /** 当前风格预设 id（P015-②） */
   style: string;
   onStyleChange: (style: string) => void;
@@ -42,7 +52,7 @@ export interface QuickComposerProps {
   onEnhance: (text: string) => Promise<string>;
   onCancel: () => void;
   onSubmit: (text: string) => void;
-  /** P024：图片 / 视频。视频走豆包 Seedance，时长档和抽屉一致。 */
+  /** P024 / P027：图片 / 视频。视频可选 Seedance 或可灵，时长档和抽屉一致。 */
   mode: "image" | "video";
   onModeChange: (mode: "image" | "video") => void;
   durationTier: "short" | "medium" | "long";
@@ -64,6 +74,8 @@ export function QuickComposer({
   busy,
   channel,
   onChannelChange,
+  videoChannel,
+  onVideoChannelChange,
   style,
   onStyleChange,
   onEnhance,
@@ -343,33 +355,47 @@ export function QuickComposer({
         </div>
       )}
 
-      {/* 通道：这里直接切，不用开对话抽屉。视频固定走豆包 API。 */}
+      {/* 通道：这里直接切，不用开对话抽屉。视频可选 Seedance / 可灵。 */}
       <div className="mt-2 flex flex-wrap items-center gap-1.5">
         <span className="pl-1 text-[11px] text-[var(--dim)]">通道</span>
-        {mode === "video" ? (
-          <span className="text-[11px] text-[var(--dim)]">豆包 API · 火山方舟 Seedance</span>
-        ) : (
-          QUICK_CHANNELS.map((opt) => (
-            <button
-              key={opt.value}
-              type="button"
-              aria-pressed={channel === opt.value}
-              aria-label={`生图通道 ${opt.label}`}
-              title={opt.hint}
-              className={`rounded-full px-2.5 py-1 text-[11px] transition ${
-                channel === opt.value
-                  ? "bg-[var(--accent)] font-medium text-[var(--on-accent)]"
-                  : "bg-white/[0.06] text-[var(--dim)] hover:bg-white/[0.12] hover:text-[var(--text)]"
-              }`}
-              onClick={() => onChannelChange(opt.value)}
-            >
-              {opt.label}
-            </button>
-          ))
-        )}
+        {mode === "video"
+          ? QUICK_VIDEO_CHANNELS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                aria-pressed={videoChannel === opt.value}
+                aria-label={`视频通道 ${opt.label}`}
+                title={opt.hint}
+                className={`rounded-full px-2.5 py-1 text-[11px] transition ${
+                  videoChannel === opt.value
+                    ? "bg-[var(--accent)] font-medium text-[var(--on-accent)]"
+                    : "bg-white/[0.06] text-[var(--dim)] hover:bg-white/[0.12] hover:text-[var(--text)]"
+                }`}
+                onClick={() => onVideoChannelChange(opt.value)}
+              >
+                {opt.label}
+              </button>
+            ))
+          : QUICK_CHANNELS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                aria-pressed={channel === opt.value}
+                aria-label={`生图通道 ${opt.label}`}
+                title={opt.hint}
+                className={`rounded-full px-2.5 py-1 text-[11px] transition ${
+                  channel === opt.value
+                    ? "bg-[var(--accent)] font-medium text-[var(--on-accent)]"
+                    : "bg-white/[0.06] text-[var(--dim)] hover:bg-white/[0.12] hover:text-[var(--text)]"
+                }`}
+                onClick={() => onChannelChange(opt.value)}
+              >
+                {opt.label}
+              </button>
+            ))}
         <span className="ml-auto hidden text-[11px] text-[var(--dim)] sm:inline">
           {mode === "video"
-            ? "视频按秒计费"
+            ? QUICK_VIDEO_CHANNELS.find((c) => c.value === videoChannel)?.hint
             : QUICK_CHANNELS.find((c) => c.value === channel)?.hint}
         </span>
       </div>

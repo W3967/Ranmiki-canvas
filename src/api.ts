@@ -142,7 +142,7 @@ export interface GenTask {
   refNodeIds: string[];
   resultNodeIds: string[];
   error: string | null;
-  /** 生图通道：comfy / doubao / doubao-app */
+  /** 生图通道：comfy / doubao / doubao-app / kling */
   provider?: string | null;
   /** 创建/更新时间（毫秒）。整组执行按创建时间排队。 */
   createdAt: number;
@@ -309,7 +309,7 @@ export interface SendMessageArgs {
   count: number;
   durationTier: DurationTier;
   wake: boolean;
-  /** 生图通道：comfy（默认）/ doubao。P007B 起可扩展。 */
+  /** 生图通道：comfy（默认）/ doubao / doubao-app / kling。视频：doubao / kling。 */
   channel?: string;
   /**
    * P012c：从哪张卡片发起的。给了就把任务节点落在这张卡片右侧 +80px
@@ -393,7 +393,11 @@ export interface StarCanvasApi {
   enhancePrompt(brief: string): Promise<string>;
   setArkKey(key: string): Promise<{ ok: true }>;
   arkKeyConfigured(): Promise<boolean>;
-  /** P016B P2：三条生图通道现在能不能用（探测本机 ComfyUI / 方舟密钥 / 豆包客户端） */
+  /** P027：写入可灵 AK+SK（只写不读）。 */
+  setKlingKeys(accessKey: string, secretKey: string): Promise<{ ok: true }>;
+  klingKeysStatus(): Promise<KlingKeyStatus>;
+  clearKlingKeys(): Promise<{ ok: true }>;
+  /** P016B P2：生图通道现在能不能用（探测本机 ComfyUI / 方舟密钥 / 可灵密钥 / 豆包客户端） */
   channelStatus(args: Record<string, never>): Promise<ChannelStatus>;
   /** P009c：把节点原图复制到指定路径（保存框由前端先弹）。 */
   saveOriginalTo(args: { boardId: string; nodeId: string; dest: string }): Promise<{ ok: true }>;
@@ -879,6 +883,20 @@ function createTauriApi(): StarCanvasApi {
       return invoke<boolean>("ark_key_configured", {});
     },
 
+    async setKlingKeys(accessKey: string, secretKey: string) {
+      await invoke("set_kling_keys", { accessKey, secretKey });
+      return { ok: true as const };
+    },
+
+    async klingKeysStatus() {
+      return invoke<KlingKeyStatus>("kling_keys_status", {});
+    },
+
+    async clearKlingKeys() {
+      await invoke("clear_kling_keys", {});
+      return { ok: true as const };
+    },
+
     // P016B P2：通道可用性探测（会真去连 ComfyUI / 豆包客户端，别在渲染里反复调）
     async channelStatus() {
       return invoke<ChannelStatus>("channel_status");
@@ -1048,6 +1066,8 @@ export interface ChannelStatus {
   comfy: boolean;
   /** 火山方舟密钥是否已配置 */
   ark: boolean;
+  /** 可灵 AK+SK 是否已配置 */
+  kling: boolean;
   /** 豆包电脑版客户端的状态 */
   doubaoApp: {
     port: number;
@@ -1065,6 +1085,20 @@ export interface AppSettings {
   sidebarCollapsed: boolean;
   /** P024：Seedance 视频模型 ID。空则用环境变量或内置默认值。 */
   arkVideoModel?: string | null;
+  /** P027：可灵 API 基址。空则用环境变量或北京默认。 */
+  klingBaseUrl?: string | null;
+  /** P027：可灵生图模型。 */
+  klingImageModel?: string | null;
+  /** P027：可灵视频模型。 */
+  klingVideoModel?: string | null;
+  /** P027：可灵视频模式 std / pro。 */
+  klingVideoMode?: string | null;
+}
+
+/** P027：可灵密钥状态。只回配置与掩码，不回明文。 */
+export interface KlingKeyStatus {
+  configured: boolean;
+  accessKeyHint: string | null;
 }
 
 export interface UsageDay {
