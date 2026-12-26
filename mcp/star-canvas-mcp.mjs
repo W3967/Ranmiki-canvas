@@ -24,6 +24,7 @@ import {
 } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
 import { homedir } from "node:os";
+import { makeThumbnail, THUMB_MAX_DIM } from "./thumb.mjs";
 
 // --- 数据库 ------------------------------------------------------------------
 
@@ -370,7 +371,7 @@ const TOOLS = [
   {
     name: "add_image_node",
     description:
-      "把一张本地图片文件加进画布，成为图片节点。文件会被复制进画布的媒体目录。",
+      "把一张本地图片文件加进画布，成为图片节点。文件会被复制进画布的媒体目录，并尽量生成 720px webp 缩略图；解不开时 thumbBlobKey 留空，前端退回原图。",
     inputSchema: {
       type: "object",
       properties: {
@@ -455,7 +456,71 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "create_group",
+    description:
+      "在一块画布上新建分组。title 去空白后不能为空。memberIds 必须全是本板节点。省略 x/y/w/h 时按成员包围盒加画布内边距自动计算。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        boardId: { type: "string" },
+        title: { type: "string" },
+        color: { type: "string", description: "分组颜色，省略则按画布配色轮转" },
+        memberIds: {
+          type: "array",
+          items: { type: "string" },
+          description: "成员节点 id，必须都属于 boardId",
+        },
+        x: { type: "number" },
+        y: { type: "number" },
+        w: { type: "number" },
+        h: { type: "number" },
+      },
+      required: ["boardId", "title"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "update_group",
+    description:
+      "改一个已有分组：标题、颜色、成员、位置尺寸。只传要改的字段。标题去空白后不能为空。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        boardId: { type: "string" },
+        groupId: { type: "string" },
+        title: { type: "string" },
+        color: { type: "string" },
+        memberIds: { type: "array", items: { type: "string" } },
+        x: { type: "number" },
+        y: { type: "number" },
+        w: { type: "number" },
+        h: { type: "number" },
+      },
+      required: ["boardId", "groupId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "delete_group",
+    description:
+      "解散分组：只删 groups 行并解除成员归属，节点本身全部保留（与界面「解散分组」一致）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        boardId: { type: "string" },
+        groupId: { type: "string" },
+      },
+      required: ["boardId", "groupId"],
+      additionalProperties: false,
+    },
+  },
 ];
+
+// 与 App.tsx 分组框一致：左右/下 30，标题栏 48。
+const GROUP_PAD = 30;
+const GROUP_TITLE_H = 48;
+const GROUP_COLORS = ["#9b8cf2", "#7fb3e8", "#8fd0a8", "#e79ec4", "#f2c572", "#6bd0c9"];
 
 function pickBoard(db, boardId) {
   if (boardId) {
@@ -470,12 +535,33 @@ function pickBoard(db, boardId) {
   return row;
 }
 
+function unlinkQuiet(path) {
+  try {
+    if (path && existsSync(path)) unlinkSync(path);
+  } catch {
+    // 删不掉就算了，不能让清理把真正的错误盖掉
+  }
+}
+
+/**
+ * 按 media.rs 约定生成缩略图。解码/编码失败返回 null（P021：节点改用原图显示）。
+ * 写盘失败则抛出，由 add_image_node 整单回滚，避免库里有 key、盘上没文件。
+ */
+function tryMakeThumbnail(bytes) {
+  try {
+    return makeThumbnail(bytes, THUMB_MAX_DIM);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * add_image_node：把本地图片复制进媒体目录并建一个 image 节点。
  *
- * 缩略图方案选 A：不生成缩略图，thumb_blob_key 留 NULL。
- * 前端 nodeThumbUrl 在 thumbUrl 为空时会退回 originalUrl（已确认 App.tsx:124），
- * 所以不会白屏，只是低缩放时直接读原图。
+ * 缩略图对齐桌面端 media.rs：
+ *   media/<boardId>/thumb/<nodeId>.webp，最长边 720，无损 WebP。
+ * 前端 decorateNode 用 convertFileSrc(`${dir}/media/${thumbBlobKey}`) 加载；
+ * thumbUrl 为空时 nodeThumbUrl 退回 originalUrl。
  */
 function addImageNode(args = {}) {
   const boardIdArg = String(args.boardId ?? "").trim();
@@ -510,8 +596,13 @@ function addImageNode(args = {}) {
 
   const nodeId = newId("mcp");
   const blobKey = `${boardIdArg}/${nodeId}.${ext}`;
+  const thumbKey = `${boardIdArg}/thumb/${nodeId}.webp`;
   const originalPath = join(MEDIA_ROOT, boardIdArg, `${nodeId}.${ext}`);
+  const thumbPath = join(MEDIA_ROOT, boardIdArg, "thumb", `${nodeId}.webp`);
   const written = [];
+
+  // 缩略图在进事务前做好：解码可能慢，别占着 SQLite 写锁。
+  const thumbBytes = tryMakeThumbnail(bytes);
 
   const db = openDb({ readOnly: false });
   try {
@@ -545,12 +636,19 @@ function addImageNode(args = {}) {
       .prepare("SELECT COALESCE(MAX(z), 0) AS z FROM nodes WHERE board_id=?")
       .get(board.id).z;
 
-    // 4) 复制原图
+    // 4) 复制原图；能生成缩略图就一并落盘
     mkdirSync(dirname(originalPath), { recursive: true });
     writeFileSync(originalPath, bytes);
     written.push(originalPath);
+    let storedThumbKey = null;
+    if (thumbBytes) {
+      mkdirSync(dirname(thumbPath), { recursive: true });
+      writeFileSync(thumbPath, thumbBytes);
+      written.push(thumbPath);
+      storedThumbKey = thumbKey;
+    }
 
-    // 5) 建节点（thumb_blob_key 留 NULL：方案 A）
+    // 5) 建节点
     // 标题默认去扩展名：界面上节点标题写成「S1_half」而不是「S1_half.png」
     const title = String(args.title ?? basename(filePath, extname(filePath)));
     db.prepare(
@@ -560,7 +658,7 @@ function addImageNode(args = {}) {
          task_id, prompt, ratio, ref_node_ids, checklist, duration_sec,
          poster_blob_key, generated_at)
        VALUES (?, ?, 'image', ?, '', 'candidate', ?, ?, ?, ?, ?,
-         NULL, ?, NULL, ?, ?,
+         NULL, ?, ?, ?, ?,
          ?, ?, NULL, NULL, 0, 0, NULL,
          NULL, NULL, NULL, '[]', NULL, NULL,
          NULL, NULL)`,
@@ -574,6 +672,7 @@ function addImageNode(args = {}) {
       h,
       maxZ + 1,
       blobKey,
+      storedThumbKey,
       basename(filePath),
       mime,
       naturalW,
@@ -597,25 +696,271 @@ function addImageNode(args = {}) {
     db.prepare("UPDATE boards SET updated_at=? WHERE id=?").run(nowMs(), board.id);
     db.exec("COMMIT");
 
-    return { nodeId, w, h, blobKey };
+    return { nodeId, w, h, blobKey, thumbBlobKey: storedThumbKey };
   } catch (err) {
     try {
       db.exec("ROLLBACK");
     } catch {
       // 事务可能已经自己结束了，忽略
     }
-    // 不留半截文件
-    for (const p of written) {
-      try {
-        if (existsSync(p)) unlinkSync(p);
-      } catch {
-        // 删不掉就算了，不能让清理把真正的错误盖掉
-      }
-    }
+    // 不留半截文件：原图和缩略图一起清
+    for (const p of written) unlinkQuiet(p);
     throw err;
   } finally {
     db.close();
   }
+}
+
+function requireBoardId(args) {
+  const boardId = String(args.boardId ?? "").trim();
+  if (!boardId) throw new Error("boardId 不能为空");
+  return boardId;
+}
+
+function requireGroupTitle(raw) {
+  const title = String(raw ?? "").trim();
+  if (!title) throw new Error("分组标题不能为空");
+  return title;
+}
+
+function normalizeMemberIds(raw) {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw new Error("memberIds 必须是数组");
+  const ids = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const id = String(item ?? "").trim();
+    if (!id) throw new Error("memberIds 里有空 id");
+    if (seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
+  return ids;
+}
+
+function assertMembersOnBoard(db, boardId, memberIds) {
+  const onBoard = db.prepare("SELECT id FROM nodes WHERE board_id=? AND id=?");
+  const anywhere = db.prepare("SELECT board_id FROM nodes WHERE id=?");
+  for (const id of memberIds) {
+    if (onBoard.get(boardId, id)) continue;
+    const other = anywhere.get(id);
+    if (other) {
+      throw new Error(`节点 ${id} 属于画布 ${other.board_id}，不能加入画布 ${boardId} 的分组`);
+    }
+    throw new Error(`节点 ${id} 不存在`);
+  }
+}
+
+function boundsOfNodes(nodes) {
+  if (nodes.length === 0) return null;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const n of nodes) {
+    minX = Math.min(minX, n.x);
+    minY = Math.min(minY, n.y);
+    maxX = Math.max(maxX, n.x + n.w);
+    maxY = Math.max(maxY, n.y + n.h);
+  }
+  return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+}
+
+function groupBoxFromMembers(nodes) {
+  const b = boundsOfNodes(nodes);
+  if (!b) return { x: 0, y: 0, w: 360, h: 240 };
+  return {
+    x: Math.round(b.x - GROUP_PAD),
+    y: Math.round(b.y - GROUP_TITLE_H),
+    w: Math.round(b.w + GROUP_PAD * 2),
+    h: Math.round(b.h + GROUP_TITLE_H + GROUP_PAD),
+  };
+}
+
+function loadMemberNodes(db, boardId, memberIds) {
+  const stmt = db.prepare("SELECT id, x, y, w, h, group_id FROM nodes WHERE board_id=? AND id=?");
+  return memberIds.map((id) => stmt.get(boardId, id));
+}
+
+function readGroup(db, boardId, groupId) {
+  return db.prepare("SELECT * FROM groups WHERE board_id=? AND id=?").get(boardId, groupId) ?? null;
+}
+
+function detachMembersFromOtherGroups(db, boardId, memberIds, keepGroupId) {
+  if (memberIds.length === 0) return;
+  const groups = db.prepare("SELECT id, items FROM groups WHERE board_id=?").all(boardId);
+  const drop = new Set(memberIds);
+  for (const g of groups) {
+    if (g.id === keepGroupId) continue;
+    const items = jsonArray(g.items);
+    const next = items.filter((id) => !drop.has(id));
+    if (next.length !== items.length) {
+      db.prepare("UPDATE groups SET items=? WHERE id=?").run(JSON.stringify(next), g.id);
+    }
+  }
+}
+
+function setMemberGroupIds(db, boardId, groupId, memberIds) {
+  const stmt = db.prepare("UPDATE nodes SET group_id=? WHERE board_id=? AND id=?");
+  for (const id of memberIds) stmt.run(groupId, boardId, id);
+}
+
+function createGroup(args = {}) {
+  const boardId = requireBoardId(args);
+  const title = requireGroupTitle(args.title);
+  const memberIds = normalizeMemberIds(args.memberIds);
+  return withDb((db) => {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const board = pickBoard(db, boardId);
+      assertMembersOnBoard(db, board.id, memberIds);
+      const members = loadMemberNodes(db, board.id, memberIds);
+      const auto = groupBoxFromMembers(members);
+      const x = typeof args.x === "number" ? args.x : auto.x;
+      const y = typeof args.y === "number" ? args.y : auto.y;
+      const w = typeof args.w === "number" ? args.w : auto.w;
+      const h = typeof args.h === "number" ? args.h : auto.h;
+      const existing = db.prepare("SELECT COUNT(*) AS n FROM groups WHERE board_id=?").get(board.id).n;
+      const color =
+        typeof args.color === "string" && args.color.trim()
+          ? args.color.trim()
+          : GROUP_COLORS[existing % GROUP_COLORS.length];
+      const id = newId("grp");
+      db.prepare(
+        "INSERT INTO groups (id, board_id, title, color, x, y, w, h, items) VALUES (?,?,?,?,?,?,?,?,?)",
+      ).run(id, board.id, title, color, x, y, w, h, JSON.stringify(memberIds));
+      detachMembersFromOtherGroups(db, board.id, memberIds, id);
+      setMemberGroupIds(db, board.id, id, memberIds);
+      db.prepare("UPDATE boards SET updated_at=? WHERE id=?").run(nowMs(), board.id);
+      db.exec("COMMIT");
+      return { groupId: id, group: groupRow(readGroup(db, board.id, id)) };
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // 事务可能已经结束
+      }
+      throw err;
+    }
+  }, { readOnly: false });
+}
+
+function updateGroup(args = {}) {
+  const boardId = requireBoardId(args);
+  const groupId = String(args.groupId ?? "").trim();
+  if (!groupId) throw new Error("groupId 不能为空");
+  return withDb((db) => {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const board = pickBoard(db, boardId);
+      const row = readGroup(db, board.id, groupId);
+      if (!row) throw new Error(`分组 ${groupId} 不在画布 ${board.id}`);
+
+      const next = {
+        title: row.title,
+        color: row.color,
+        x: row.x,
+        y: row.y,
+        w: row.w,
+        h: row.h,
+        items: jsonArray(row.items),
+      };
+      let changed = false;
+      if (args.title !== undefined) {
+        next.title = requireGroupTitle(args.title);
+        changed = true;
+      }
+      if (args.color !== undefined) {
+        const color = String(args.color ?? "").trim();
+        if (!color) throw new Error("color 不能为空");
+        next.color = color;
+        changed = true;
+      }
+      for (const key of ["x", "y", "w", "h"]) {
+        if (args[key] !== undefined) {
+          if (typeof args[key] !== "number" || !Number.isFinite(args[key])) {
+            throw new Error(`${key} 必须是数字`);
+          }
+          next[key] = args[key];
+          changed = true;
+        }
+      }
+      if (args.memberIds !== undefined) {
+        const memberIds = normalizeMemberIds(args.memberIds);
+        assertMembersOnBoard(db, board.id, memberIds);
+        const prev = new Set(next.items);
+        const keep = new Set(memberIds);
+        const clear = db.prepare(
+          "UPDATE nodes SET group_id=NULL WHERE board_id=? AND id=? AND group_id=?",
+        );
+        for (const id of prev) {
+          if (!keep.has(id)) clear.run(board.id, id, groupId);
+        }
+        detachMembersFromOtherGroups(db, board.id, memberIds, groupId);
+        setMemberGroupIds(db, board.id, groupId, memberIds);
+        next.items = memberIds;
+        changed = true;
+      }
+      if (!changed) {
+        db.exec("COMMIT");
+        return { changed: false, group: groupRow(row) };
+      }
+      db.prepare(
+        "UPDATE groups SET title=?, color=?, x=?, y=?, w=?, h=?, items=? WHERE board_id=? AND id=?",
+      ).run(
+        next.title,
+        next.color,
+        next.x,
+        next.y,
+        next.w,
+        next.h,
+        JSON.stringify(next.items),
+        board.id,
+        groupId,
+      );
+      db.prepare("UPDATE boards SET updated_at=? WHERE id=?").run(nowMs(), board.id);
+      db.exec("COMMIT");
+      return { changed: true, group: groupRow(readGroup(db, board.id, groupId)) };
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // 事务可能已经结束
+      }
+      throw err;
+    }
+  }, { readOnly: false });
+}
+
+function deleteGroup(args = {}) {
+  const boardId = requireBoardId(args);
+  const groupId = String(args.groupId ?? "").trim();
+  if (!groupId) throw new Error("groupId 不能为空");
+  return withDb((db) => {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const board = pickBoard(db, boardId);
+      const row = readGroup(db, board.id, groupId);
+      if (!row) throw new Error(`分组 ${groupId} 不在画布 ${board.id}`);
+      const members = jsonArray(row.items);
+      // 与 db::delete_group 一致：只删分组行，节点留下并解除归属。
+      db.prepare("DELETE FROM groups WHERE board_id=? AND id=?").run(board.id, groupId);
+      db.prepare("UPDATE nodes SET group_id=NULL WHERE board_id=? AND group_id=?").run(
+        board.id,
+        groupId,
+      );
+      db.prepare("UPDATE boards SET updated_at=? WHERE id=?").run(nowMs(), board.id);
+      db.exec("COMMIT");
+      return { deleted: groupId, dissolved: true, memberIds: members };
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // 事务可能已经结束
+      }
+      throw err;
+    }
+  }, { readOnly: false });
 }
 
 function callTool(name, args = {}) {
@@ -816,6 +1161,7 @@ function callTool(name, args = {}) {
 
         // 与 Rust `gc::delete_nodes_with_gc` 一致：先删库，再查引用，
         // 没人用了才移进回收站（7 天后由应用启动时清理），撤销恢复还能搬回来。
+        // candidates 含 thumb_blob_key，所以 P025 生成的缩略图也会一起进 trash。
         const stillUsed = new Set();
         for (const r of db
           .prepare(
@@ -833,6 +1179,15 @@ function callTool(name, args = {}) {
         }
         return { deleted: args.nodeId, trashedBlobs: trashed };
       }, { readOnly: false });
+
+    case "create_group":
+      return createGroup(args);
+
+    case "update_group":
+      return updateGroup(args);
+
+    case "delete_group":
+      return deleteGroup(args);
 
     case "get_usage":
       return withDb((db) => {

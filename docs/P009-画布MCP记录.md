@@ -113,8 +113,8 @@ delete_node       ✓ 行删掉、原图从 media 移进 trash/<blobKey>
 ## 七、已知限制
 
 1. **看不到图片内容**：只给 `imageBlobKey`，客户端要自己想办法读文件（都在 `%APPDATA%\com.w3967.star-canvas\media\` 下）。
-2. **图片节点没有缩略图**：`add_image_node` 不生成 720px webp（Node 侧不解码图片），`thumb_blob_key` 留 NULL，前端退回用原图显示（`App.tsx` 的 `nodeThumbUrl` 已确认有这个兜底），低缩放时略重但不会白屏。
+2. ~~**图片节点没有缩略图**~~ **已解决（P025）**：`add_image_node` 会生成最长边 720 的 webp；解不开的格式仍按 P021 把 `thumb_blob_key` 留 NULL，前端退回原图。
 3. **只能导入图片**：视频节点、预设设定集节点都没有 MCP 入口。
-4. **不能改分组**：分组结构能读，但没提供增删改。
+4. ~~**不能改分组**~~ **已解决（P025）**：新增 `create_group` / `update_group` / `delete_group`；`get_board` 继续返回完整分组。
 5. ~~**界面不会自动刷新**：MCP 改完数据库，应用里的画布要刷新（切板或重启）才看得见。~~
    **已解决（P013）**：后端加了数据文件监视，MCP / 后台任务写完数据库后画布会自己刷新。

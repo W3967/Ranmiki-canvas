@@ -159,7 +159,11 @@ try {
   check("kind='image'", row?.kind === "image", row?.kind);
   check("status='candidate'", row?.status === "candidate", row?.status);
   check("image_blob_key 正确", row?.image_blob_key === blobKey, row?.image_blob_key);
-  check("thumb_blob_key 为 NULL（方案 A）", row?.thumb_blob_key === null, row?.thumb_blob_key);
+  check(
+    "thumb_blob_key 指向 <boardId>/thumb/<nodeId>.webp（P025）",
+    row?.thumb_blob_key === `${boardId}/thumb/${nodeId}.webp`,
+    row?.thumb_blob_key,
+  );
   check("mime=image/png", row?.mime === "image/png", row?.mime);
   check("orig_filename=S1_half.png", row?.orig_filename === "S1_half.png", row?.orig_filename);
   check("natural_w/natural_h = 1024×1024", row?.natural_w === 1024 && row?.natural_h === 1024, `${row?.natural_w}×${row?.natural_h}`);
