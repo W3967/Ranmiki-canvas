@@ -17,6 +17,7 @@ pub mod media;
 pub mod preset;
 pub mod queue;
 pub mod secrets;
+pub mod seedance;
 pub mod settings;
 pub mod templates;
 
@@ -758,9 +759,9 @@ async fn send_message(
                 anchor_world_x,
                 anchor_world_y,
             )?;
-            // P007：图片任务投进后台队列——先返回给前端（状态是 pending），
-            // 真正的生图在另一个 blocking 线程里跑，前端 4s 轮询看状态推进。
-            if mode == "image" {
+            // P007 / P024：图片和视频任务都投进后台队列——先返回给前端（状态是 pending），
+            // 真正的生成在另一个 blocking 线程里跑，前端 4s 轮询看状态推进。
+            if mode == "image" || mode == "video" {
                 if let Some(task_id) = enqueued.get("taskId").and_then(|v| v.as_str()) {
                     let task_id = task_id.to_string();
                     let db_task = db.clone();
@@ -892,8 +893,13 @@ pub fn enqueue_media_message(
             ref_node_ids: ref_node_ids.to_vec(),
             result_node_ids: vec![],
             error: None,
-            // P007：默认走本机 ComfyUI；前端可指定 doubao
-            provider: Some(channel.unwrap_or("comfy").to_string()),
+            // P007：默认走本机 ComfyUI；前端可指定 doubao。
+            // P024：视频目前只走火山方舟 Seedance，不管抽屉里选的是哪条生图通道。
+            provider: Some(if mode == "video" {
+                "doubao".into()
+            } else {
+                channel.unwrap_or("comfy").to_string()
+            }),
             created_at: now,
             updated_at: now,
         },
@@ -965,9 +971,17 @@ fn create_task_draft(
     x: f64,
     y: f64,
     connect_from_ids: Vec<String>,
+    media_type: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let conn = state.db.lock();
-    let node_id = create_task_draft_in(&conn, &board_id, x, y, &connect_from_ids)?;
+    let node_id = create_task_draft_in_kind(
+        &conn,
+        &board_id,
+        x,
+        y,
+        &connect_from_ids,
+        media_type.as_deref().unwrap_or("image"),
+    )?;
     Ok(serde_json::json!({ "id": node_id }))
 }
 
@@ -979,6 +993,18 @@ pub fn create_task_draft_in(
     y: f64,
     connect_from_ids: &[String],
 ) -> Result<String, String> {
+    create_task_draft_in_kind(conn, board_id, x, y, connect_from_ids, "image")
+}
+
+pub fn create_task_draft_in_kind(
+    conn: &rusqlite::Connection,
+    board_id: &str,
+    x: f64,
+    y: f64,
+    connect_from_ids: &[String],
+    media_type: &str,
+) -> Result<String, String> {
+    let video = media_type == "video";
     let max_z: i64 = conn
         .query_row(
             "SELECT COALESCE(MAX(z),0) FROM nodes WHERE board_id=?1",
@@ -991,7 +1017,7 @@ pub fn create_task_draft_in(
         id: node_id.clone(),
         board_id: board_id.to_string(),
         kind: "task".into(),
-        title: "图片".into(),
+        title: if video { "视频".into() } else { "图片".into() },
         body: String::new(),
         status: None,
         x,
@@ -1016,7 +1042,8 @@ pub fn create_task_draft_in(
         ratio: None,
         ref_node_ids: vec![],
         checklist: None,
-        duration_sec: None,
+        // 视频草稿用 duration_sec 做标记：start_task_draft 看到它就建成 video 任务。
+        duration_sec: if video { Some(10.0) } else { None },
         poster_blob_key: None,
         generated_at: None,
     };
@@ -1041,6 +1068,7 @@ async fn start_task_from_node(
     ratio: String,
     count: Option<i64>,
     channel: Option<String>,
+    duration_tier: Option<String>,
     app: tauri::AppHandle,
 ) -> Result<serde_json::Value, String> {
     let prompt = prompt.trim().to_string();
@@ -1053,7 +1081,7 @@ async fn start_task_from_node(
     let db_for_task = db.clone();
     let task_id = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
         let conn = db_for_task.lock();
-        start_task_draft(
+        start_task_draft_with_duration(
             &conn,
             &board_id,
             &node_id,
@@ -1061,6 +1089,7 @@ async fn start_task_from_node(
             &ratio,
             count.unwrap_or(1),
             channel.as_deref(),
+            duration_tier.as_deref(),
         )
     })
     .await
@@ -1086,6 +1115,19 @@ pub fn start_task_draft(
     ratio: &str,
     count: i64,
     channel: Option<&str>,
+) -> Result<String, String> {
+    start_task_draft_with_duration(conn, board_id, node_id, prompt, ratio, count, channel, None)
+}
+
+pub fn start_task_draft_with_duration(
+    conn: &rusqlite::Connection,
+    board_id: &str,
+    node_id: &str,
+    prompt: &str,
+    ratio: &str,
+    count: i64,
+    channel: Option<&str>,
+    duration_tier: Option<&str>,
 ) -> Result<String, String> {
     use rusqlite::OptionalExtension as _;
 
@@ -1124,20 +1166,26 @@ pub fn start_task_draft(
         rusqlite::params![prompt, title, ratio, refs_json, board_id, node_id],
     )
     .map_err(|e| format!("更新节点失败: {e}"))?;
+    let video = node.duration_sec.is_some() || node.title == "视频";
+    let tier = duration_tier.unwrap_or("medium");
     let task = GenTask {
         id: new_id(),
         board_id: board_id.to_string(),
         task_node_id: Some(node_id.to_string()),
         status: "pending".into(),
         wake_state: "queued".into(),
-        media_type: "image".into(),
+        media_type: if video { "video".into() } else { "image".into() },
         ratio: Some(ratio.to_string()),
-        duration_tier: None,
+        duration_tier: if video { Some(tier.to_string()) } else { None },
         count: crate::comfy::clamp_count(count),
         ref_node_ids: refs,
         result_node_ids: vec![],
         error: None,
-        provider: Some(channel.unwrap_or("comfy").to_string()),
+        provider: Some(if video {
+            "doubao".into()
+        } else {
+            channel.unwrap_or("comfy").to_string()
+        }),
         created_at: now,
         updated_at: now,
     };

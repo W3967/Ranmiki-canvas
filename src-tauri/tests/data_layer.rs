@@ -2861,3 +2861,477 @@ fn draft_task_stores_clamped_count() {
     assert_eq!(task.provider.as_deref(), Some("comfy"));
 }
 
+// --- P024：Seedance 异步视频通道 -------------------------------------------
+
+fn video_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+struct VideoEnvGuard;
+
+impl Drop for VideoEnvGuard {
+    fn drop(&mut self) {
+        std::env::remove_var("STAR_CANVAS_ARK_BASE");
+        std::env::remove_var("STAR_CANVAS_ARK_VIDEO_POLL_MS");
+        std::env::remove_var("STAR_CANVAS_ARK_VIDEO_TIMEOUT_MS");
+        std::env::remove_var("STAR_CANVAS_ARK_VIDEO_MODEL");
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MockArkVideoMode {
+    Ok,
+    Failed,
+    Expired,
+    HtmlDownload,
+    HoldRunning,
+}
+
+struct MockArkVideo {
+    base: String,
+    last_create_body: std::sync::Arc<std::sync::Mutex<String>>,
+    poll_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn sample_mp4() -> Vec<u8> {
+    // 最小可识别的 ISO BMFF：size + `ftyp` + brand `isom`
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&24u32.to_be_bytes());
+    bytes.extend_from_slice(b"ftyp");
+    bytes.extend_from_slice(b"isom");
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    bytes.extend_from_slice(b"isom");
+    bytes.extend_from_slice(b"mp4-bytes-for-p024");
+    bytes
+}
+
+fn spawn_ark_video(mode: MockArkVideoMode) -> MockArkVideo {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let last_create_body = Arc::new(Mutex::new(String::new()));
+    let poll_count = Arc::new(AtomicUsize::new(0));
+    let body_bg = last_create_body.clone();
+    let poll_bg = poll_count.clone();
+    let base = format!("http://127.0.0.1:{port}");
+    let base_bg = base.clone();
+
+    std::thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let Ok(mut sock) = incoming else { continue };
+            let req = read_http(&mut sock);
+            let path = http_path(&req);
+            let method = req
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().next())
+                .unwrap_or("GET");
+            if method == "POST" && path.starts_with("/contents/generations/tasks") {
+                *body_bg.lock().unwrap() = http_body(&req).to_string();
+                write_http_text(&mut sock, 200, r#"{"id":"cgt-mock-p024"}"#);
+                continue;
+            }
+            if method == "GET" && path.starts_with("/contents/generations/tasks/") {
+                let n = poll_bg.fetch_add(1, Ordering::SeqCst);
+                let payload = match mode {
+                    MockArkVideoMode::Failed => {
+                        r#"{"id":"cgt-mock-p024","status":"failed","error":{"code":"InternalError","message":"mock video failed ark-secret-fixture-key"}}"#.to_string()
+                    }
+                    MockArkVideoMode::Expired => {
+                        r#"{"id":"cgt-mock-p024","status":"expired","error":{"code":"Expired","message":"mock video expired"}}"#.to_string()
+                    }
+                    MockArkVideoMode::HoldRunning => {
+                        r#"{"id":"cgt-mock-p024","status":"running"}"#.to_string()
+                    }
+                    MockArkVideoMode::Ok | MockArkVideoMode::HtmlDownload => {
+                        if n == 0 {
+                            r#"{"id":"cgt-mock-p024","status":"queued"}"#.to_string()
+                        } else if n == 1 {
+                            r#"{"id":"cgt-mock-p024","status":"running"}"#.to_string()
+                        } else {
+                            format!(
+                                r#"{{"id":"cgt-mock-p024","status":"succeeded","duration":10,"content":{{"video_url":"{base_bg}/video.mp4"}}}}"#
+                            )
+                        }
+                    }
+                };
+                write_http_text(&mut sock, 200, &payload);
+                continue;
+            }
+            if path.starts_with("/video.mp4") {
+                if matches!(mode, MockArkVideoMode::HtmlDownload) {
+                    write_http_text(
+                        &mut sock,
+                        200,
+                        "<html><body>not a video ark-secret-fixture-key</body></html>",
+                    );
+                } else {
+                    write_http_bytes(&mut sock, 200, &sample_mp4());
+                }
+                continue;
+            }
+            write_http_text(&mut sock, 404, r#"{"error":{"message":"not found"}}"#);
+        }
+    });
+
+    MockArkVideo {
+        base,
+        last_create_body,
+        poll_count,
+    }
+}
+
+fn with_ark_video_mock<T>(mode: MockArkVideoMode, f: impl FnOnce(&MockArkVideo) -> T) -> T {
+    let _lock = video_test_lock();
+    let mock = spawn_ark_video(mode);
+    std::env::set_var("STAR_CANVAS_ARK_BASE", &mock.base);
+    std::env::set_var("STAR_CANVAS_ARK_VIDEO_POLL_MS", "20");
+    std::env::set_var("STAR_CANVAS_ARK_VIDEO_TIMEOUT_MS", "8000");
+    std::env::set_var("STAR_CANVAS_ARK_VIDEO_MODEL", "doubao-seedance-2-0-260128");
+    let _env = VideoEnvGuard;
+    f(&mock)
+}
+
+fn enqueue_video(
+    database: &Db,
+    board_id: &str,
+    prompt: &str,
+    refs: &[String],
+    ratio: &str,
+    duration_tier: &str,
+    channel: Option<&str>,
+) -> (String, String) {
+    let enqueued = ranmiki_canvas_lib::enqueue_media_message(
+        database,
+        board_id,
+        prompt,
+        refs,
+        "video",
+        ratio,
+        1,
+        duration_tier,
+        channel,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    (
+        enqueued["taskId"].as_str().unwrap().to_string(),
+        enqueued["taskNodeId"].as_str().unwrap().to_string(),
+    )
+}
+
+fn video_result_nodes(database: &Db, board_id: &str, task_id: &str) -> Vec<CanvasNode> {
+    let conn = database.lock();
+    let data = db::get_board_data(&conn, board_id).unwrap();
+    data.nodes
+        .into_iter()
+        .filter(|node| node.task_id.as_deref() == Some(task_id) && node.kind == "video")
+        .collect()
+}
+
+#[test]
+fn seedance_async_video_lands_node_on_originating_board() {
+    with_ark_video_mock(MockArkVideoMode::Ok, |mock| {
+        let dir = tmp_dir("seedance-ok");
+        let database = Db::open(&dir).unwrap();
+        ranmiki_canvas_lib::secrets::seal_ark(&dir, "ark-secret-fixture-key").unwrap();
+        let board_id = "board-video-ok";
+        {
+            let conn = database.lock();
+            db::create_board(&conn, board_id, "视频板", 1).unwrap();
+            db::upsert_node(&conn, &sample_node(board_id, "ref-s1", "参考S1")).unwrap();
+        }
+        write_ref_png(&database, board_id, "ref-s1");
+
+        let (task_id, task_node_id) = enqueue_video(
+            &database,
+            board_id,
+            "星空裙转身",
+            &["ref-s1".into()],
+            "9:16",
+            "medium",
+            Some("comfy"),
+        );
+        {
+            // 对话抽屉发起的任务卡在原点时，result_anchor 会退回「板内最右侧」。
+            // 挪开原点，才能核对 P020 的「任务卡右侧 +40」。
+            let conn = database.lock();
+            let mut task_node = db::get_node(&conn, board_id, &task_node_id).unwrap().unwrap();
+            task_node.x = 300.0;
+            task_node.y = 200.0;
+            db::upsert_node(&conn, &task_node).unwrap();
+        }
+        ranmiki_canvas_lib::queue::run_image_task(&database, &task_id, None).unwrap();
+
+        let conn = database.lock();
+        let task = db::get_task(&conn, &task_id).unwrap().unwrap();
+        assert_eq!(task.status, "completed");
+        assert_eq!(task.media_type, "video");
+        assert_eq!(task.provider.as_deref(), Some("doubao"));
+        assert_eq!(task.result_node_ids.len(), 1);
+        let node_id = &task.result_node_ids[0];
+        let node = db::get_node(&conn, board_id, node_id).unwrap().unwrap();
+        assert_eq!(node.kind, "video");
+        assert_eq!(node.mime.as_deref(), Some("video/mp4"));
+        assert_eq!(node.duration_sec, Some(10.0));
+        assert_eq!(node.natural_w, Some(720));
+        assert_eq!(node.natural_h, Some(1280));
+        let task_node = db::get_node(&conn, board_id, &task_node_id).unwrap().unwrap();
+        assert!(
+            (node.x - (task_node.x + task_node.w + 40.0)).abs() < 0.1,
+            "结果该落在任务卡右侧 +40"
+        );
+        let data = db::get_board_data(&conn, board_id).unwrap();
+        assert!(
+            data.edges
+                .iter()
+                .any(|edge| edge.from_id == "ref-s1" && edge.to_id == *node_id && edge.label == "参考"),
+            "参考图到视频结果要有血缘边"
+        );
+        drop(conn);
+
+        let key = node.image_blob_key.clone().unwrap();
+        assert!(key.ends_with(".mp4"), "视频该落成 mp4: {key}");
+        let bytes = fs::read(database.data_dir.join("media").join(&key)).unwrap();
+        assert!(ranmiki_canvas_lib::seedance::looks_like_video(&bytes));
+        assert!(mock.poll_count.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+    });
+}
+
+#[test]
+fn seedance_reference_images_keep_slot_order_and_roles() {
+    with_ark_video_mock(MockArkVideoMode::Ok, |mock| {
+        let dir = tmp_dir("seedance-refs");
+        let database = Db::open(&dir).unwrap();
+        ranmiki_canvas_lib::secrets::seal_ark(&dir, "ark-secret-fixture-key").unwrap();
+        let board_id = "board-video-refs";
+        {
+            let conn = database.lock();
+            db::create_board(&conn, board_id, "参考顺序", 1).unwrap();
+            db::upsert_node(&conn, &sample_node(board_id, "ref-a", "图A")).unwrap();
+            db::upsert_node(&conn, &sample_node(board_id, "ref-b", "图B")).unwrap();
+        }
+        let dir_media = database.data_dir.join("media").join(board_id);
+        fs::create_dir_all(&dir_media).unwrap();
+        fs::write(dir_media.join("ref-a.png"), sample_png_pixels(32, 24)).unwrap();
+        fs::write(dir_media.join("ref-b.png"), sample_png_pixels(20, 28)).unwrap();
+
+        let (task_id, _) = enqueue_video(
+            &database,
+            board_id,
+            "图1走到图2",
+            &["ref-a".into(), "ref-b".into()],
+            "16:9",
+            "short",
+            Some("doubao"),
+        );
+        ranmiki_canvas_lib::queue::run_image_task(&database, &task_id, None).unwrap();
+
+        let body = mock.last_create_body.lock().unwrap().clone();
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let content = parsed["content"].as_array().expect("content 该是数组");
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(content[1]["role"], "first_frame");
+        assert_eq!(content[2]["type"], "image_url");
+        assert_eq!(content[2]["role"], "last_frame");
+        assert_eq!(parsed["duration"], 5);
+        assert_eq!(parsed["ratio"], "16:9");
+        assert_eq!(parsed["watermark"], false);
+        let first = content[1]["image_url"]["url"].as_str().unwrap();
+        let second = content[2]["image_url"]["url"].as_str().unwrap();
+        assert!(first.starts_with("data:image/"));
+        assert!(second.starts_with("data:image/"));
+        assert_ne!(first, second, "两张参考图字节不同，data URI 也不该一样");
+    });
+}
+
+#[test]
+fn seedance_missing_key_marks_failed_without_orphans() {
+    with_ark_video_mock(MockArkVideoMode::Ok, |_mock| {
+        let dir = tmp_dir("seedance-nokey");
+        let database = Db::open(&dir).unwrap();
+        let board_id = "board-video-nokey";
+        {
+            let conn = database.lock();
+            db::create_board(&conn, board_id, "没密钥", 1).unwrap();
+        }
+        let (task_id, _) = enqueue_video(
+            &database,
+            board_id,
+            "没有密钥",
+            &[],
+            "1:1",
+            "medium",
+            Some("doubao-app"),
+        );
+        ranmiki_canvas_lib::queue::run_image_task(&database, &task_id, None).unwrap();
+        let conn = database.lock();
+        let task = db::get_task(&conn, &task_id).unwrap().unwrap();
+        assert_eq!(task.status, "failed");
+        assert!(
+            task.error.as_deref().unwrap_or("").contains("密钥"),
+            "缺密钥要说清楚: {:?}",
+            task.error
+        );
+        drop(conn);
+        assert!(video_result_nodes(&database, board_id, &task_id).is_empty());
+        assert!(
+            media_files_for_board(&database, board_id)
+                .iter()
+                .all(|path| path.extension().and_then(|e| e.to_str()) != Some("mp4")),
+            "失败不能留下 mp4"
+        );
+    });
+}
+
+#[test]
+fn seedance_failed_and_expired_redact_key_and_leave_no_orphans() {
+    for mode in [MockArkVideoMode::Failed, MockArkVideoMode::Expired] {
+        with_ark_video_mock(mode, |_mock| {
+            let dir = tmp_dir("seedance-fail");
+            let database = Db::open(&dir).unwrap();
+            ranmiki_canvas_lib::secrets::seal_ark(&dir, "ark-secret-fixture-key").unwrap();
+            let board_id = "board-video-fail";
+            {
+                let conn = database.lock();
+                db::create_board(&conn, board_id, "失败", 1).unwrap();
+            }
+            let (task_id, _) = enqueue_video(
+                &database,
+                board_id,
+                "会失败",
+                &[],
+                "16:9",
+                "long",
+                Some("doubao"),
+            );
+            ranmiki_canvas_lib::queue::run_image_task(&database, &task_id, None).unwrap();
+            let conn = database.lock();
+            let task = db::get_task(&conn, &task_id).unwrap().unwrap();
+            assert_eq!(task.status, "failed");
+            let err = task.error.clone().unwrap_or_default();
+            assert!(!err.contains("ark-secret-fixture-key"), "错误里不能出现明文密钥: {err}");
+            assert!(
+                err.contains("mock video failed") || err.contains("mock video expired") || err.contains("expired") || err.contains("failed"),
+                "失败原因要留下来: {err}"
+            );
+            drop(conn);
+            assert!(video_result_nodes(&database, board_id, &task_id).is_empty());
+        });
+    }
+}
+
+#[test]
+fn seedance_html_download_is_rejected() {
+    with_ark_video_mock(MockArkVideoMode::HtmlDownload, |_mock| {
+        let dir = tmp_dir("seedance-html");
+        let database = Db::open(&dir).unwrap();
+        ranmiki_canvas_lib::secrets::seal_ark(&dir, "ark-secret-fixture-key").unwrap();
+        let board_id = "board-video-html";
+        {
+            let conn = database.lock();
+            db::create_board(&conn, board_id, "假视频", 1).unwrap();
+        }
+        let (task_id, _) = enqueue_video(
+            &database,
+            board_id,
+            "下载到网页",
+            &[],
+            "16:9",
+            "medium",
+            Some("doubao"),
+        );
+        ranmiki_canvas_lib::queue::run_image_task(&database, &task_id, None).unwrap();
+        let conn = database.lock();
+        let task = db::get_task(&conn, &task_id).unwrap().unwrap();
+        assert_eq!(task.status, "failed");
+        let err = task.error.clone().unwrap_or_default();
+        assert!(!err.contains("ark-secret-fixture-key"));
+        drop(conn);
+        assert!(video_result_nodes(&database, board_id, &task_id).is_empty());
+        assert!(
+            media_files_for_board(&database, board_id)
+                .iter()
+                .all(|path| path.extension().and_then(|e| e.to_str()) != Some("mp4"))
+        );
+    });
+}
+
+#[test]
+fn seedance_cancel_during_polling_writes_nothing() {
+    with_ark_video_mock(MockArkVideoMode::HoldRunning, |_mock| {
+        let dir = tmp_dir("seedance-cancel");
+        let database = Db::open(&dir).unwrap();
+        ranmiki_canvas_lib::secrets::seal_ark(&dir, "ark-secret-fixture-key").unwrap();
+        let board_id = "board-video-cancel";
+        {
+            let conn = database.lock();
+            db::create_board(&conn, board_id, "取消", 1).unwrap();
+        }
+        let (task_id, _) = enqueue_video(
+            &database,
+            board_id,
+            "取消轮询",
+            &[],
+            "16:9",
+            "medium",
+            Some("doubao"),
+        );
+        let db_bg = database.clone();
+        let task_bg = task_id.clone();
+        let handle = std::thread::spawn(move || {
+            ranmiki_canvas_lib::queue::run_image_task(&db_bg, &task_bg, None)
+        });
+
+        let started = std::time::Instant::now();
+        loop {
+            let status = {
+                let conn = database.lock();
+                db::get_task(&conn, &task_id)
+                    .unwrap()
+                    .map(|task| task.status)
+                    .unwrap_or_default()
+            };
+            if status == "generating" || started.elapsed() > std::time::Duration::from_secs(3) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        {
+            let conn = database.lock();
+            let mut task = db::get_task(&conn, &task_id).unwrap().unwrap();
+            task.status = "cancelled".into();
+            db::upsert_task(&conn, &task).unwrap();
+        }
+        handle.join().unwrap().unwrap();
+
+        let conn = database.lock();
+        let task = db::get_task(&conn, &task_id).unwrap().unwrap();
+        assert_eq!(task.status, "cancelled");
+        assert!(task.result_node_ids.is_empty());
+        drop(conn);
+        assert!(video_result_nodes(&database, board_id, &task_id).is_empty());
+        assert!(
+            media_files_for_board(&database, board_id)
+                .iter()
+                .all(|path| path.extension().and_then(|e| e.to_str()) != Some("mp4"))
+        );
+    });
+}
+
+#[test]
+fn seedance_downloaded_bytes_must_look_like_video() {
+    assert!(!ranmiki_canvas_lib::seedance::looks_like_video(b""));
+    assert!(!ranmiki_canvas_lib::seedance::looks_like_video(
+        b"<html><body>403 Forbidden</body></html>"
+    ));
+    assert!(ranmiki_canvas_lib::seedance::looks_like_video(&sample_mp4()));
+}
+

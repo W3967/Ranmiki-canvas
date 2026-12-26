@@ -306,7 +306,8 @@ export function ChatDrawer({
           count,
           durationTier,
           wake: true,
-          channel,
+          // 视频目前只走火山方舟 Seedance；生图通道选择不影响视频任务。
+          channel: mode === "video" ? "doubao" : channel,
         })
         .then((result) => ({ ...result, boardId: targetBoardId }));
     },
@@ -947,7 +948,7 @@ export function ChatDrawer({
               <span className="min-w-0 flex-1 truncate">
                 {mode === "image"
                   ? `${ratio} · ${count} 张 · ${CHANNEL_LABELS[channel]}`
-                  : `${ratio} · ${DURATIONS.find((d) => d.value === durationTier)?.label ?? ""}`}
+                  : `${ratio} · ${DURATIONS.find((d) => d.value === durationTier)?.label ?? ""} · 豆包 API`}
               </span>
               {/* P016B P1-7：这张图花不花钱，生成前就写在按钮旁边 */}
               {mode === "image" && (
@@ -1017,6 +1018,11 @@ export function ChatDrawer({
                       </button>
                     ))}
                   </div>
+                )}
+                {mode === "video" && (
+                  <p className="text-[11px] leading-relaxed text-[var(--dim)]">
+                    视频走豆包（火山方舟）API，按秒计费；本机 ComfyUI 和豆包客户端还没有视频通道
+                  </p>
                 )}
                 {mode === "image" && (
                   <div className="space-y-1">

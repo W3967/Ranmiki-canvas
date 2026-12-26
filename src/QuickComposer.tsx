@@ -42,7 +42,21 @@ export interface QuickComposerProps {
   onEnhance: (text: string) => Promise<string>;
   onCancel: () => void;
   onSubmit: (text: string) => void;
+  /** P024：图片 / 视频。视频走豆包 Seedance，时长档和抽屉一致。 */
+  mode: "image" | "video";
+  onModeChange: (mode: "image" | "video") => void;
+  durationTier: "short" | "medium" | "long";
+  onDurationTierChange: (tier: "short" | "medium" | "long") => void;
+  ratio: string;
+  onRatioChange: (ratio: string) => void;
 }
+
+const QUICK_RATIOS = ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"] as const;
+const QUICK_DURATIONS: { value: "short" | "medium" | "long"; label: string }[] = [
+  { value: "short", label: "短 · 5秒" },
+  { value: "medium", label: "中 · 10秒" },
+  { value: "long", label: "长 · 15秒" },
+];
 
 export function QuickComposer({
   open,
@@ -55,6 +69,12 @@ export function QuickComposer({
   onEnhance,
   onCancel,
   onSubmit,
+  mode,
+  onModeChange,
+  durationTier,
+  onDurationTierChange,
+  ratio,
+  onRatioChange,
 }: QuickComposerProps) {
   const [text, setText] = useState("");
   const [enhancing, setEnhancing] = useState(false);
@@ -165,7 +185,13 @@ export function QuickComposer({
           value={text}
           onChange={(event) => setText(event.target.value)}
           placeholder={
-            refs.length > 0 ? "说要画什么，用上面这些当参考…" : "说一句要画的…（Enter 发送）"
+            mode === "video"
+              ? refs.length > 0
+                ? "说要生成什么视频，用上面这些当参考…"
+                : "说一句要生成的视频…（Enter 发送）"
+              : refs.length > 0
+                ? "说要画什么，用上面这些当参考…"
+                : "说一句要画的…（Enter 发送）"
           }
           className="min-w-0 flex-1 bg-transparent text-sm text-[var(--text)] outline-none placeholder:text-[var(--dim)]"
           style={{ minHeight: 0 }}
@@ -255,32 +281,101 @@ export function QuickComposer({
         </p>
       )}
 
-      {/* 通道：这里直接切，不用开对话抽屉 */}
       <div className="mt-2 flex flex-wrap items-center gap-1.5">
-        <span className="pl-1 text-[11px] text-[var(--dim)]">通道</span>
-        {QUICK_CHANNELS.map((opt) => (
+        <span className="pl-1 text-[11px] text-[var(--dim)]">类型</span>
+        {(
+          [
+            { value: "image" as const, label: "图片" },
+            { value: "video" as const, label: "视频" },
+          ] as const
+        ).map((opt) => (
           <button
             key={opt.value}
             type="button"
-            aria-pressed={channel === opt.value}
-            aria-label={`生图通道 ${opt.label}`}
-            title={opt.hint}
+            aria-pressed={mode === opt.value}
+            aria-label={`生成${opt.label}`}
             className={`rounded-full px-2.5 py-1 text-[11px] transition ${
-              channel === opt.value
+              mode === opt.value
                 ? "bg-[var(--accent)] font-medium text-[var(--on-accent)]"
                 : "bg-white/[0.06] text-[var(--dim)] hover:bg-white/[0.12] hover:text-[var(--text)]"
             }`}
-            onClick={() => onChannelChange(opt.value)}
+            onClick={() => onModeChange(opt.value)}
           >
             {opt.label}
           </button>
         ))}
+      </div>
+
+      {mode === "video" && (
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+          <span className="pl-1 text-[11px] text-[var(--dim)]">比例</span>
+          {QUICK_RATIOS.map((r) => (
+            <button
+              key={r}
+              type="button"
+              aria-pressed={ratio === r}
+              className={`rounded-full px-2 py-0.5 text-[10.5px] transition ${
+                ratio === r
+                  ? "bg-[var(--accent)] font-medium text-[var(--on-accent)]"
+                  : "bg-white/[0.06] text-[var(--dim)] hover:bg-white/[0.12] hover:text-[var(--text)]"
+              }`}
+              onClick={() => onRatioChange(r)}
+            >
+              {r}
+            </button>
+          ))}
+          <span className="pl-1 text-[11px] text-[var(--dim)]">时长</span>
+          {QUICK_DURATIONS.map((d) => (
+            <button
+              key={d.value}
+              type="button"
+              aria-pressed={durationTier === d.value}
+              className={`rounded-full px-2 py-0.5 text-[10.5px] transition ${
+                durationTier === d.value
+                  ? "bg-[var(--accent)] font-medium text-[var(--on-accent)]"
+                  : "bg-white/[0.06] text-[var(--dim)] hover:bg-white/[0.12] hover:text-[var(--text)]"
+              }`}
+              onClick={() => onDurationTierChange(d.value)}
+            >
+              {d.label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* 通道：这里直接切，不用开对话抽屉。视频固定走豆包 API。 */}
+      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+        <span className="pl-1 text-[11px] text-[var(--dim)]">通道</span>
+        {mode === "video" ? (
+          <span className="text-[11px] text-[var(--dim)]">豆包 API · 火山方舟 Seedance</span>
+        ) : (
+          QUICK_CHANNELS.map((opt) => (
+            <button
+              key={opt.value}
+              type="button"
+              aria-pressed={channel === opt.value}
+              aria-label={`生图通道 ${opt.label}`}
+              title={opt.hint}
+              className={`rounded-full px-2.5 py-1 text-[11px] transition ${
+                channel === opt.value
+                  ? "bg-[var(--accent)] font-medium text-[var(--on-accent)]"
+                  : "bg-white/[0.06] text-[var(--dim)] hover:bg-white/[0.12] hover:text-[var(--text)]"
+              }`}
+              onClick={() => onChannelChange(opt.value)}
+            >
+              {opt.label}
+            </button>
+          ))
+        )}
         <span className="ml-auto hidden text-[11px] text-[var(--dim)] sm:inline">
-          {QUICK_CHANNELS.find((c) => c.value === channel)?.hint}
+          {mode === "video"
+            ? "视频按秒计费"
+            : QUICK_CHANNELS.find((c) => c.value === channel)?.hint}
         </span>
       </div>
 
-      {/* 风格：点一下把风格词并进提示词（对照 TapNow 的分类标签） */}
+      {/* 风格：点一下把风格词并进提示词（对照 TapNow 的分类标签）。视频不套生图风格。 */}
+      {mode !== "video" && (
       <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
         <span className="pl-1 text-[11px] text-[var(--dim)]">风格</span>
         {STYLE_PRESETS.map((s) => (
@@ -301,6 +396,7 @@ export function QuickComposer({
           </button>
         ))}
       </div>
+      )}
       {enhanceError && (
         <p className="mt-1.5 pl-1 text-[11px] text-[#ff8a8a]">帮写失败：{enhanceError}</p>
       )}

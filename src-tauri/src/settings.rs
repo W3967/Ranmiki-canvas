@@ -20,6 +20,9 @@ pub struct Settings {
     /// 老版本 settings.json 没有这个键也能读，读到当 false。
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    /// P024：Seedance 视频模型 ID。空 = 用环境变量或内置默认值。
+    #[serde(default)]
+    pub ark_video_model: Option<String>,
 }
 
 fn default_channel() -> String {
@@ -36,6 +39,7 @@ impl Default for Settings {
             default_channel: default_channel(),
             daily_budget: default_budget(),
             sidebar_collapsed: false,
+            ark_video_model: None,
         }
     }
 }

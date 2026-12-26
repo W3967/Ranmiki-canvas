@@ -439,6 +439,8 @@ export interface StarCanvasApi {
     x: number;
     y: number;
     connectFromIds: string[];
+    /** P024：image（默认）或 video。视频草稿写词后走 Seedance。 */
+    mediaType?: "image" | "video";
   }): Promise<{ id: string }>;
   /** 给草稿节点写词并开跑：入边就是这次参考图（连几根吃几张）。 */
   startTaskFromNode(args: {
@@ -448,6 +450,7 @@ export interface StarCanvasApi {
     ratio: string;
     count?: number;
     channel?: string;
+    durationTier?: DurationTier;
   }): Promise<{ taskId: string }>;
 }
 
@@ -952,6 +955,7 @@ function createTauriApi(): StarCanvasApi {
         x: args.x,
         y: args.y,
         connectFromIds: args.connectFromIds,
+        mediaType: args.mediaType ?? "image",
       });
     },
 
@@ -963,6 +967,7 @@ function createTauriApi(): StarCanvasApi {
         ratio: args.ratio,
         count: args.count ?? 1,
         channel: args.channel ?? "comfy",
+        durationTier: args.durationTier ?? null,
       });
     },
   };
@@ -1026,6 +1031,8 @@ export interface AppSettings {
   dailyBudget: number;
   /** P012a：左侧边栏是否收起。false = 展开（默认）。 */
   sidebarCollapsed: boolean;
+  /** P024：Seedance 视频模型 ID。空则用环境变量或内置默认值。 */
+  arkVideoModel?: string | null;
 }
 
 export interface UsageDay {

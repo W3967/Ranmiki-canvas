@@ -209,8 +209,11 @@ pub fn run_image_task(
     if task.status != "pending" && task.status != "generating" {
         return Ok(());
     }
+    if task.media_type == "video" {
+        return run_video_task(db, task_id, app);
+    }
     if task.media_type != "image" {
-        return Err("视频生成还没有通道".into());
+        return Err(format!("还不支持的生成类型: {}", task.media_type));
     }
 
     set_task_status(db, task_id, "generating", None, None)?;
@@ -468,6 +471,169 @@ fn land_result_node(
         }
         let conn = db.lock();
         let _ = db::delete_nodes(&conn, &task.board_id, &[node_id]);
+        return Err(err);
+    }
+    Ok(node_id)
+}
+
+/// 跑一个视频任务。和图片任务同一套状态机：generating → 落节点 → completed / failed。
+/// 视频目前只走豆包（火山方舟）Seedance；ComfyUI / 豆包客户端还没有视频通道，
+/// 这里直接改走 doubao，不假装本机也能出视频。
+fn run_video_task(
+    db: &Db,
+    task_id: &str,
+    app: Option<tauri::AppHandle>,
+) -> Result<(), String> {
+    let task = {
+        let conn = db.lock();
+        db::get_task(&conn, task_id)?
+    }
+    .ok_or_else(|| format!("任务 {task_id} 不存在"))?;
+
+    if task.status != "pending" && task.status != "generating" {
+        return Ok(());
+    }
+
+    set_task_status(db, task_id, "generating", None, None)?;
+    if task_is_cancelled(db, task_id) {
+        return Ok(());
+    }
+
+    let result = (|| -> Result<crate::seedance::SeedanceVideo, String> {
+        let refs = collect_ref_images(db, &task.board_id, &task.ref_node_ids)?;
+        let prompt = {
+            let conn = db.lock();
+            let mut text = String::new();
+            if let Some(node_id) = task.task_node_id.as_deref() {
+                if let Some(node) = db::get_node(&conn, &task.board_id, node_id)? {
+                    text = node.body.clone();
+                }
+            }
+            text
+        };
+        if prompt.trim().is_empty() {
+            return Err("任务没有提示词".into());
+        }
+
+        let ratio = task.ratio.clone().unwrap_or_else(|| "16:9".into());
+        let duration_tier = task
+            .duration_tier
+            .clone()
+            .unwrap_or_else(|| "medium".into());
+        let config = crate::seedance::SeedanceConfig::from_env_and_dir(&db.data_dir);
+        let req = crate::seedance::SeedanceRequest {
+            prompt: with_ref_slot_hint(&prompt, refs.len()),
+            ratio,
+            ref_images: refs,
+            duration_tier,
+        };
+        crate::seedance::generate_with_cancel(&db.data_dir, &config, &req, &|| {
+            task_is_cancelled(db, task_id)
+        })
+    })();
+
+    match result {
+        Ok(video) => {
+            if task_is_cancelled(db, task_id) {
+                return Ok(());
+            }
+            match land_video_result_node(db, &task, &video.bytes, &video.mime, video.duration_sec) {
+                Ok(node_id) => {
+                    if task_is_cancelled(db, task_id) {
+                        rollback_result_nodes(db, &task.board_id, &[node_id]);
+                        return Ok(());
+                    }
+                    set_task_status(db, task_id, "completed", None, Some(vec![node_id]))?;
+                    notify(&app, "未晞画好了", "视频已经放回画布了，点开看看");
+                }
+                Err(err) => {
+                    let _ = set_task_status(db, task_id, "failed", Some(&err), None);
+                    notify(&app, "生成失败", &clip_for_notify(&err));
+                }
+            }
+        }
+        Err(err) => {
+            if task_is_cancelled(db, task_id) || err.contains("任务已取消") {
+                return Ok(());
+            }
+            let _ = set_task_status(db, task_id, "failed", Some(&err), None);
+            notify(&app, "生成失败", &clip_for_notify(&err));
+        }
+    }
+    Ok(())
+}
+
+/// 把一段结果视频落成节点：存 MP4 → 建 video 节点 → 连参考线。
+///
+/// 画布节点没有单独的 `video_blob_key` 列：上传视频也是把原文件写进
+/// `image_blob_key`，播放走 `originalUrl`。生成结果沿用同一套字段。
+fn land_video_result_node(
+    db: &Db,
+    task: &crate::db::GenTask,
+    bytes: &[u8],
+    mime: &str,
+    duration_sec: f64,
+) -> Result<String, String> {
+    let node_id = new_id();
+    let ext = media::guess_ext(Some(mime), Some("result.mp4"));
+    let original_key = media::save_original(&db.data_dir, &task.board_id, &node_id, &ext, bytes)?;
+
+    let ratio = task.ratio.clone().unwrap_or_else(|| "16:9".into());
+    let (natural_w, natural_h) = crate::seedance::size_for_ratio(&ratio);
+    let (w, media_h) = fit_size(natural_w, natural_h, 420.0, 600.0);
+    let h = media_h + 34.0;
+    let (base_x, base_y, max_z) = result_anchor(db, &task.board_id, task);
+
+    let node = CanvasNode {
+        id: node_id.clone(),
+        board_id: task.board_id.clone(),
+        kind: "video".into(),
+        title: "生成结果".into(),
+        body: String::new(),
+        status: Some("candidate".into()),
+        x: base_x,
+        y: base_y,
+        w,
+        h,
+        z: max_z + 1,
+        preset_key: None,
+        image_blob_key: Some(original_key.clone()),
+        thumb_blob_key: None,
+        orig_filename: Some(format!("{node_id}.{ext}")),
+        mime: Some(mime.to_string()),
+        natural_w: Some(natural_w),
+        natural_h: Some(natural_h),
+        group_id: None,
+        stack_id: None,
+        stack_order: 0,
+        locked: false,
+        pin_color: None,
+        task_id: Some(task.id.clone()),
+        prompt: None,
+        ratio: task.ratio.clone(),
+        ref_node_ids: task.ref_node_ids.clone(),
+        checklist: Some(serde_json::json!({})),
+        duration_sec: Some(duration_sec),
+        poster_blob_key: None,
+        generated_at: Some(now_ms()),
+    };
+
+    let write = (|| -> Result<(), String> {
+        let conn = db.lock();
+        db::upsert_node(&conn, &node)?;
+        for from in &task.ref_node_ids {
+            if from.starts_with("asset:") {
+                continue;
+            }
+            db::create_edge(&conn, &task.board_id, from, &node_id, "参考")?;
+        }
+        db::touch_board(&conn, &task.board_id, now_ms())?;
+        Ok(())
+    })();
+    if let Err(err) = write {
+        let _ = media::delete_blob(&db.data_dir, &original_key);
+        let conn = db.lock();
+        let _ = db::delete_nodes(&conn, &task.board_id, &[node_id.clone()]);
         return Err(err);
     }
     Ok(node_id)

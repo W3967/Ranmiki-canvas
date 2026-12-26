@@ -21,6 +21,8 @@ export interface InlineComposerProps {
   onCancel: () => void;
   onSubmit: (text: string) => void;
   onOpenDrawer: () => void;
+  /** P024：视频草稿 / 视频节点改写时走视频通道 */
+  video?: boolean;
 }
 
 export function InlineComposer({
@@ -33,6 +35,7 @@ export function InlineComposer({
   onCancel,
   onSubmit,
   onOpenDrawer,
+  video = false,
 }: InlineComposerProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
 
@@ -57,7 +60,7 @@ export function InlineComposer({
         <input
           ref={inputRef}
           defaultValue={initial}
-          placeholder="写清要画什么，用这张当参考…"
+          placeholder={video ? "写清要生成什么视频，用这张当参考…" : "写清要画什么，用这张当参考…"}
           aria-label="提示词"
           className="min-w-0 flex-1 bg-transparent text-[13.5px] text-[var(--text)] outline-none placeholder:text-[var(--dim)]"
           style={{ minHeight: 0 }}
@@ -122,7 +125,7 @@ export function InlineComposer({
         </button>
       </div>
       <p className="mt-1.5 truncate pl-1 text-[10.5px] leading-none text-[var(--dim)]">
-        以「{title}」为参考生成 · Enter 发起 · Esc 收起
+        以「{title}」为参考{video ? "生成视频" : "生成"} · Enter 发起 · Esc 收起
       </p>
     </div>
   );

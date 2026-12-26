@@ -41,6 +41,7 @@ export function SettingsPanel({
   const [deepseekDraft, setDeepseekDraft] = useState("");
   const [arkDraft, setArkDraft] = useState("");
   const [budgetDraft, setBudgetDraft] = useState("");
+  const [videoModelDraft, setVideoModelDraft] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const queryClient = useQueryClient();
 
@@ -69,6 +70,7 @@ export function SettingsPanel({
   useEffect(() => {
     if (open && settingsQuery.data) {
       setBudgetDraft(String(settingsQuery.data.dailyBudget));
+      setVideoModelDraft(settingsQuery.data.arkVideoModel ?? "");
     }
   }, [open, settingsQuery.data]);
 
@@ -78,6 +80,7 @@ export function SettingsPanel({
         defaultChannel: "comfy",
         dailyBudget: 5,
         sidebarCollapsed: false,
+        arkVideoModel: null,
       };
       return api.saveSettings({ ...base, ...patch });
     },
@@ -252,6 +255,36 @@ export function SettingsPanel({
                 >
                   保存
                 </button>
+              </div>
+            </section>
+
+            <section>
+              <div className="text-[11.5px] text-[var(--dim)]">
+                视频模型 ID（Seedance）
+              </div>
+              <div className="mt-1.5 flex gap-2">
+                <input
+                  type="text"
+                  value={videoModelDraft}
+                  onChange={(e) => setVideoModelDraft(e.target.value)}
+                  placeholder="doubao-seedance-2-0-260128"
+                  className="flex-1 rounded-lg bg-white/[0.06] px-2.5 py-1.5 text-[12px] text-[var(--text)] outline-none focus:bg-white/[0.1]"
+                  aria-label="视频模型 ID"
+                />
+                <button
+                  type="button"
+                  className={chip(false)}
+                  onClick={() =>
+                    saveMutation.mutate({
+                      arkVideoModel: videoModelDraft.trim() || null,
+                    })
+                  }
+                >
+                  保存
+                </button>
+              </div>
+              <div className="mt-1 text-[11px] text-[var(--dim)]">
+                留空则用环境变量 STAR_CANVAS_ARK_VIDEO_MODEL，再没有就用默认型号。视频和生图共用上面这把方舟密钥。
               </div>
             </section>
 

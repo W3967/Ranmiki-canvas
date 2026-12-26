@@ -1287,7 +1287,7 @@ pub fn get_task(conn: &Connection, task_id: &str) -> Result<Option<GenTask>, Str
 pub fn list_tasks_needing_run(conn: &Connection) -> Result<Vec<GenTask>, String> {
     let sql = format!(
         "SELECT {TASK_COLS} FROM tasks
-         WHERE status IN ('pending','generating') AND media_type='image'
+         WHERE status IN ('pending','generating') AND media_type IN ('image','video')
          ORDER BY created_at ASC"
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;

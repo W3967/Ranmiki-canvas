@@ -1415,6 +1415,10 @@ export function App() {
   const [quickChannelTouched, setQuickChannelTouched] = useState(false);
   // P015-②：输入条里的风格标签（提交时作为后缀并进提示词）
   const [quickStyle, setQuickStyle] = useState("none");
+  // P024：空格输入条也能切视频；时长/比例和对话抽屉同一套档位。
+  const [quickMode, setQuickMode] = useState<"image" | "video">("image");
+  const [quickDuration, setQuickDuration] = useState<"short" | "medium" | "long">("medium");
+  const [quickRatio, setQuickRatio] = useState("16:9");
   // P012a：左侧边栏展开/收起。状态存 settings.json（老配置没有这个键时读到「展开」）。
   const [boardDialog, setBoardDialog] = useState<
     | { mode: "create" }
@@ -2700,6 +2704,7 @@ export function App() {
   const createDraftDownstream = async (
     fromIds: string[],
     at: { x: number; y: number } | null,
+    mediaType: "image" | "video" = "image",
   ) => {
     const boardId = boardIdRef.current;
     const sources = fromIds
@@ -2720,14 +2725,19 @@ export function App() {
         x: Math.round(x),
         y: Math.round(y),
         connectFromIds: sources.map((node) => node.id),
+        mediaType,
       });
       await invalidateBoard(boardId);
       setSelectedIds([id]);
       setSelectedEdgeId(null);
       showNotice(
-        sources.length > 1
-          ? `生成节点立好了:${sources.length} 张参考都连上了,写完提示词才开画`
-          : "生成节点立好了:点它写提示词,别的图也能连过来当参考",
+        mediaType === "video"
+          ? sources.length > 1
+            ? `视频生成节点立好了:${sources.length} 张参考都连上了,写完提示词才开拍`
+            : "视频生成节点立好了:点它写提示词,别的图也能连过来当参考"
+          : sources.length > 1
+            ? `生成节点立好了:${sources.length} 张参考都连上了,写完提示词才开画`
+            : "生成节点立好了:点它写提示词,别的图也能连过来当参考",
       );
     } catch (error) {
       showNotice(
@@ -2764,7 +2774,15 @@ export function App() {
     setInlineComposer(null);
     const body = text.trim();
     if (!boardId || !node || !body) return;
-    const ratio = node.ratio ?? "1:1";
+    const videoDraft = node.kind === "task" && (node.durationSec != null || node.title === "视频");
+    const video = videoDraft || node.kind === "video";
+    const ratio = node.ratio ?? (video ? "16:9" : "1:1");
+    const durationTier =
+      node.durationSec != null && node.durationSec <= 6
+        ? "short"
+        : node.durationSec != null && node.durationSec >= 13
+          ? "long"
+          : "medium";
     try {
       pushHistory();
       if (node.kind === "task" && !taskByNodeId.has(node.id)) {
@@ -2774,29 +2792,30 @@ export function App() {
           prompt: body,
           ratio,
           count: 1,
-          channel: quickChannel,
+          channel: video ? "doubao" : quickChannel,
+          durationTier: video ? durationTier : undefined,
         });
         await invalidateBoard(boardId);
         await invalidateConversation(boardId);
-        showNotice("开画了,参考图就是连过来的那几张");
+        showNotice(video ? "开拍了,参考图就是连过来的那几张" : "开画了,参考图就是连过来的那几张");
         return;
       }
       await api.sendMessage({
         boardId,
         body,
         refNodeIds: [nodeId],
-        mode: "image",
+        mode: video ? "video" : "image",
         // 沿用这张图当时用的比例，重画才不会突然变形
         ratio,
         count: 1,
-        durationTier: "medium",
+        durationTier: video ? durationTier : "medium",
         wake: true,
-        channel: quickChannel,
+        channel: video ? "doubao" : quickChannel,
         anchorNodeId: nodeId,
       });
       await invalidateBoard(boardId);
       await invalidateConversation(boardId);
-      showNotice("已按这句重画,新任务卡在它右边");
+      showNotice(video ? "已按这句重拍,新任务卡在它右边" : "已按这句重画,新任务卡在它右边");
     } catch (error) {
       showNotice(
         `没发起生成:${error instanceof Error ? error.message : String(error)}`,
@@ -2860,17 +2879,25 @@ export function App() {
         boardId,
         body,
         refNodeIds: refIds,
-        mode: "image",
-        ratio: "1:1",
+        mode: quickMode,
+        ratio: quickMode === "video" ? quickRatio : "1:1",
         count: 1,
-        durationTier: "medium",
+        durationTier: quickMode === "video" ? quickDuration : "medium",
         wake: true,
-        channel: quickChannel,
+        channel: quickMode === "video" ? "doubao" : quickChannel,
         anchorNodeId: anchorId,
       });
       await invalidateBoard(boardId);
       await invalidateConversation(boardId);
-      showNotice(anchorId ? "已发起生成，新卡片长在选中卡片右边" : "已发起生成");
+      showNotice(
+        quickMode === "video"
+          ? anchorId
+            ? "已发起视频生成，新卡片长在选中卡片右边"
+            : "已发起视频生成"
+          : anchorId
+            ? "已发起生成，新卡片长在选中卡片右边"
+            : "已发起生成",
+      );
     } catch (error) {
       showNotice(
         `没发起生成:${error instanceof Error ? error.message : String(error)}`,
@@ -5252,6 +5279,12 @@ export function App() {
             onEnhance={(brief) => api.enhancePrompt(brief)}
             onCancel={() => setComposerOpen(false)}
             onSubmit={(text) => void submitComposer(text)}
+            mode={quickMode}
+            onModeChange={setQuickMode}
+            durationTier={quickDuration}
+            onDurationTierChange={setQuickDuration}
+            ratio={quickRatio}
+            onRatioChange={setQuickRatio}
           />
 
           {/* P016B P1-2：单击节点 → 节点下方浮出一条写词条（长对话仍走右侧抽屉） */}
@@ -5267,6 +5300,11 @@ export function App() {
                 setInlineComposer(null);
                 cancelInlineComposer();
               }}
+              video={
+                inlineTarget.kind === "video" ||
+                (inlineTarget.kind === "task" &&
+                  (inlineTarget.durationSec != null || inlineTarget.title === "视频"))
+              }
               onSubmit={(text) => void submitInline(inlineTarget.id, text)}
               onOpenDrawer={() => {
                 setInlineComposer(null);
@@ -5737,13 +5775,20 @@ export function App() {
               <button
                 type="button"
                 className={menuItem}
-                disabled
-                title="视频通道还没接，先不做"
-                style={{ opacity: 0.45, cursor: "not-allowed" }}
+                onClick={() =>
+                  void createDraftDownstream(
+                    createMenu.fromIds,
+                    {
+                      x: createMenu.wx,
+                      y: createMenu.wy,
+                    },
+                    "video",
+                  )
+                }
               >
                 <Icon name="film" size={16} />
                 视频生成
-                <span className="ml-auto text-[11px] text-[var(--dim)]">通道未接</span>
+                <span className="ml-auto text-[11px] text-[var(--dim)]">写词再拍</span>
               </button>
               <button
                 type="button"
