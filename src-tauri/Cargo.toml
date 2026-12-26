@@ -1,6 +1,6 @@
 [package]
 name = "ranmiki-canvas"
-version = "0.2.0"
+version = "0.3.0"
 description = "星空画布 · 兰未晞的独立无限画布"
 authors = ["W3967"]
 edition = "2021"

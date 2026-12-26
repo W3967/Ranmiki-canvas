@@ -1,0 +1,216 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (defaults to v<version from tauri.conf.json>)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Extract version and verify tag
+        id: meta
+        run: |
+          $conf = Get-Content -Raw -Path 'src-tauri/tauri.conf.json' | ConvertFrom-Json
+          $version = [string]$conf.version
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            throw 'src-tauri/tauri.conf.json is missing version'
+          }
+
+          $expectedTag = "v$version"
+          $tag = $expectedTag
+
+          if ('${{ github.ref_type }}' -eq 'tag') {
+            $tag = '${{ github.ref_name }}'
+            if ($tag -ne $expectedTag) {
+              throw "Tag '$tag' does not match tauri.conf.json version (expected '$expectedTag')"
+            }
+          } elseif ('${{ github.event_name }}' -eq 'workflow_dispatch') {
+            $inputTag = '${{ github.event.inputs.tag }}'
+            if (-not [string]::IsNullOrWhiteSpace($inputTag)) {
+              $tag = $inputTag.Trim()
+              if ($tag -ne $expectedTag) {
+                throw "workflow_dispatch tag '$tag' does not match tauri.conf.json version (expected '$expectedTag')"
+              }
+            }
+          }
+
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "VERSION=$version`nTAG=$tag`n")
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "version=$version`ntag=$tag`n")
+          Write-Host "VERSION=$version TAG=$tag"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test data layer
+        run: cargo test --manifest-path src-tauri/Cargo.toml --test data_layer
+
+      - name: Package NSIS installer
+        run: npm run package
+
+      - name: Collect installer and portable bundle
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:VERSION
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            throw 'VERSION is not set'
+          }
+
+          $assetsDir = Join-Path $PWD 'release-assets'
+          New-Item -ItemType Directory -Force -Path $assetsDir | Out-Null
+
+          $nsisDir = Join-Path $PWD 'src-tauri/target/release/bundle/nsis'
+          $installerName = "Ranmiki-canvas_${version}_x64-setup.exe"
+          $expectedInstaller = Join-Path $nsisDir $installerName
+          $installerDest = Join-Path $assetsDir $installerName
+
+          if (Test-Path -LiteralPath $expectedInstaller) {
+            Copy-Item -LiteralPath $expectedInstaller -Destination $installerDest -Force
+          } else {
+            $fallback = Get-ChildItem -LiteralPath $nsisDir -Filter '*-setup.exe' -File -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if (-not $fallback) {
+              throw "NSIS installer not found under $nsisDir"
+            }
+            Copy-Item -LiteralPath $fallback.FullName -Destination $installerDest -Force
+            Write-Host "Renamed $($fallback.Name) -> $installerName"
+          }
+
+          $exeCandidates = @(
+            (Join-Path $PWD 'src-tauri/target/release/ranmiki-canvas.exe'),
+            (Join-Path $PWD 'src-tauri/target/release/Ranmiki-canvas.exe')
+          )
+          $exeSrc = $exeCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $exeSrc) {
+            throw 'Portable executable not found (ranmiki-canvas.exe or Ranmiki-canvas.exe)'
+          }
+
+          $stageDir = Join-Path $PWD '_portable_stage'
+          if (Test-Path -LiteralPath $stageDir) {
+            Remove-Item -LiteralPath $stageDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          Copy-Item -LiteralPath $exeSrc -Destination (Join-Path $stageDir 'Ranmiki-canvas.exe') -Force
+
+          $shortcutBat = @'
+          @echo off
+          setlocal
+          set "APP_EXE=%~dp0Ranmiki-canvas.exe"
+          if not exist "%APP_EXE%" (
+            echo Ranmiki-canvas.exe not found next to this script.
+            exit /b 1
+          )
+          powershell -NoProfile -ExecutionPolicy Bypass -Command "$desktop = [Environment]::GetFolderPath('Desktop'); $lnk = Join-Path $desktop 'Ranmiki-canvas.lnk'; $shell = New-Object -ComObject WScript.Shell; $shortcut = $shell.CreateShortcut($lnk); $shortcut.TargetPath = $env:APP_EXE; $shortcut.WorkingDirectory = [System.IO.Path]::GetDirectoryName($env:APP_EXE); $shortcut.WindowStyle = 1; $shortcut.Description = 'Ranmiki-canvas'; $shortcut.Save(); Write-Host ('Created: ' + $lnk)"
+          if errorlevel 1 exit /b 1
+          echo Desktop shortcut created.
+          '@
+          $shortcutBat = ($shortcutBat -split "`n" | ForEach-Object { $_.TrimStart() }) -join "`r`n"
+          $batPath = Join-Path $stageDir '创建桌面快捷方式.bat'
+          $ascii = New-Object System.Text.UTF8Encoding $false
+          [System.IO.File]::WriteAllText($batPath, $shortcutBat.Trim() + "`r`n", $ascii)
+
+          $readme = @"
+          Ranmiki-canvas $version · 星空画布（免安装版）
+
+          要求：Windows 10/11 x64，以及系统自带的 WebView2 运行时。
+          解压后双击 Ranmiki-canvas.exe 即可运行。需要桌面图标时，运行「创建桌面快捷方式.bat」。
+
+          数据目录：%APPDATA%\com.w3967.star-canvas
+          从旧版本升级时请继续使用该目录，画布数据会直接沿用。
+
+          本压缩包只包含程序本体与启动说明，不含设定集素材、API Key 或其它密钥。
+          "@
+          $readme = ($readme -split "`n" | ForEach-Object { $_.TrimStart() }) -join "`r`n"
+          $readmePath = Join-Path $stageDir 'README.txt'
+          $utf8Bom = New-Object System.Text.UTF8Encoding $true
+          [System.IO.File]::WriteAllText($readmePath, $readme.Trim() + "`r`n", $utf8Bom)
+
+          $portableName = "Ranmiki-canvas_${version}_x64_portable.zip"
+          $portableDest = Join-Path $assetsDir $portableName
+          if (Test-Path -LiteralPath $portableDest) {
+            Remove-Item -LiteralPath $portableDest -Force
+          }
+          Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath $portableDest -Force
+
+          $notesSrc = Join-Path $PWD "docs/releases/v$version.md"
+          $notesDest = Join-Path $assetsDir 'RELEASE_NOTES.md'
+          if (Test-Path -LiteralPath $notesSrc) {
+            Copy-Item -LiteralPath $notesSrc -Destination $notesDest -Force
+          } else {
+            $fallbackNotes = @"
+          本地优先的 AI 创作无限画布。数据全在本机，零账号、零云同步。
+
+          ## 两种装法，任选
+
+          | 文件 | 说明 |
+          |---|---|
+          | ``Ranmiki-canvas_${version}_x64-setup.exe`` | 安装版。当前用户安装，不需要管理员权限 |
+          | ``Ranmiki-canvas_${version}_x64_portable.zip`` | 免安装版。解压即用；包内附「创建桌面快捷方式.bat」 |
+
+          要求：Windows 10/11 x64 + 系统自带 WebView2。
+
+          ## v0.3.0 新增（P023–P027）
+
+          - ComfyUI 多张生成：按张依次出图，每张换种子
+          - 火山方舟 Seedance 异步视频生成
+          - 画布 MCP 自动缩略图与分组管理
+          - 多画板搜索 / 复制与单板导入导出
+          - 可灵官方生图与视频生成渠道
+
+          数据目录：``%APPDATA%\com.w3967.star-canvas``
+          "@
+            $fallbackNotes = ($fallbackNotes -split "`n" | ForEach-Object { $_.TrimStart() }) -join "`n"
+            [System.IO.File]::WriteAllText($notesDest, $fallbackNotes.Trim() + "`n", (New-Object System.Text.UTF8Encoding $false))
+          }
+
+          Get-ChildItem -LiteralPath $assetsDir | ForEach-Object { Write-Host $_.Name }
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: "Ranmiki-canvas v${{ env.VERSION }} · 星空画布"
+          body_path: release-assets/RELEASE_NOTES.md
+          files: |
+            release-assets/Ranmiki-canvas_${{ env.VERSION }}_x64-setup.exe
+            release-assets/Ranmiki-canvas_${{ env.VERSION }}_x64_portable.zip
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
