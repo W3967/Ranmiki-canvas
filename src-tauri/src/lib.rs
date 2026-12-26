@@ -751,7 +751,7 @@ async fn send_message(
                 &ref_node_ids,
                 &mode,
                 &ratio,
-                count,
+                crate::comfy::clamp_count(count),
                 &duration_tier,
                 channel.as_deref(),
                 anchor_node_id.as_deref(),
@@ -888,7 +888,7 @@ pub fn enqueue_media_message(
             media_type: if mode == "video" { "video".into() } else { "image".into() },
             ratio: Some(ratio.to_string()),
             duration_tier: if mode == "video" { Some(duration_tier.to_string()) } else { None },
-            count,
+            count: crate::comfy::clamp_count(count),
             ref_node_ids: ref_node_ids.to_vec(),
             result_node_ids: vec![],
             error: None,
@@ -1039,6 +1039,7 @@ async fn start_task_from_node(
     node_id: String,
     prompt: String,
     ratio: String,
+    count: Option<i64>,
     channel: Option<String>,
     app: tauri::AppHandle,
 ) -> Result<serde_json::Value, String> {
@@ -1052,7 +1053,15 @@ async fn start_task_from_node(
     let db_for_task = db.clone();
     let task_id = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
         let conn = db_for_task.lock();
-        start_task_draft(&conn, &board_id, &node_id, &prompt, &ratio, channel.as_deref())
+        start_task_draft(
+            &conn,
+            &board_id,
+            &node_id,
+            &prompt,
+            &ratio,
+            count.unwrap_or(1),
+            channel.as_deref(),
+        )
     })
     .await
     .map_err(|err| format!("起任务被中断: {err}"))??;
@@ -1075,6 +1084,7 @@ pub fn start_task_draft(
     node_id: &str,
     prompt: &str,
     ratio: &str,
+    count: i64,
     channel: Option<&str>,
 ) -> Result<String, String> {
     use rusqlite::OptionalExtension as _;
@@ -1123,7 +1133,7 @@ pub fn start_task_draft(
         media_type: "image".into(),
         ratio: Some(ratio.to_string()),
         duration_tier: None,
-        count: 1,
+        count: crate::comfy::clamp_count(count),
         ref_node_ids: refs,
         result_node_ids: vec![],
         error: None,

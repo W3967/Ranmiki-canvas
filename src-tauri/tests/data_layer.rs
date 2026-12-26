@@ -2178,7 +2178,7 @@ fn task_draft_takes_incoming_edges_as_reference_order() {
 
     let task_id = {
         let conn = database.lock();
-        ranmiki_canvas_lib::start_task_draft(&conn, board_id, &draft_id, "换成冬装", "3:4", None)
+        ranmiki_canvas_lib::start_task_draft(&conn, board_id, &draft_id, "换成冬装", "3:4", 1, None)
             .unwrap()
     };
     {
@@ -2198,7 +2198,7 @@ fn task_draft_takes_incoming_edges_as_reference_order() {
         assert_eq!(node.prompt.as_deref(), Some("换成冬装"));
         assert_eq!(node.title, "换成冬装");
         assert!(
-            ranmiki_canvas_lib::start_task_draft(&conn, board_id, &draft_id, "再来", "1:1", None)
+            ranmiki_canvas_lib::start_task_draft(&conn, board_id, &draft_id, "再来", "1:1", 1, None)
                 .is_err(),
             "同一个节点不能起第二次"
         );
@@ -2268,5 +2268,596 @@ fn doubao_downloaded_bytes_must_be_an_image() {
     assert!(!ranmiki_canvas_lib::doubao_app::looks_like_image(b""));
     let png = sample_png_pixels(8, 8);
     assert!(ranmiki_canvas_lib::doubao_app::looks_like_image(&png));
+}
+
+// --- P023：ComfyUI 多张生成 -------------------------------------------------
+
+fn comfy_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+struct ComfyEnvGuard;
+
+impl Drop for ComfyEnvGuard {
+    fn drop(&mut self) {
+        std::env::remove_var("STAR_CANVAS_COMFY_URL");
+        std::env::remove_var("STAR_CANVAS_COMFY_POLL_MS");
+        std::env::remove_var("STAR_CANVAS_COMFY_TIMEOUT_MS");
+    }
+}
+
+#[derive(Clone)]
+enum MockComfyMode {
+    Ok,
+    /// 第 n 次 `/prompt`（从 1 起）在 history 里标 error。
+    FailOnPrompt(usize),
+    /// history 先返回未完成，给取消测试留窗口。
+    HoldMs(u64),
+}
+
+struct MockComfy {
+    base: String,
+    seeds: std::sync::Arc<std::sync::Mutex<Vec<i64>>>,
+    batch_sizes: std::sync::Arc<std::sync::Mutex<Vec<i64>>>,
+    prompt_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn png_for_seed(seed: i64) -> Vec<u8> {
+    let tint = (seed.rem_euclid(200) + 20) as u8;
+    let img = image::RgbImage::from_fn(24, 16, |x, y| {
+        image::Rgb([tint, (x % 256) as u8, (y % 256) as u8])
+    });
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    png
+}
+
+fn http_path(req: &str) -> String {
+    req.lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("/")
+        .to_string()
+}
+
+fn http_body(req: &str) -> &str {
+    req.split("\r\n\r\n").nth(1).unwrap_or("")
+}
+
+fn write_http_text(sock: &mut std::net::TcpStream, status: u16, body: &str) {
+    use std::io::Write;
+    let resp = format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = sock.write_all(resp.as_bytes());
+}
+
+fn write_http_bytes(sock: &mut std::net::TcpStream, status: u16, bytes: &[u8]) {
+    use std::io::Write;
+    let header = format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    let _ = sock.write_all(header.as_bytes());
+    let _ = sock.write_all(bytes);
+}
+
+fn extract_seed(workflow: &serde_json::Value) -> i64 {
+    workflow
+        .pointer("/8/inputs/seed")
+        .and_then(|v| v.as_i64())
+        .or_else(|| {
+            workflow
+                .pointer("/14/inputs/noise_seed")
+                .and_then(|v| v.as_i64())
+        })
+        .unwrap_or(0)
+}
+
+fn extract_batch_size(workflow: &serde_json::Value) -> i64 {
+    workflow
+        .pointer("/6/inputs/batch_size")
+        .and_then(|v| v.as_i64())
+        .or_else(|| {
+            workflow
+                .pointer("/13/inputs/batch_size")
+                .and_then(|v| v.as_i64())
+        })
+        .unwrap_or(0)
+}
+
+fn spawn_comfy(mode: MockComfyMode) -> MockComfy {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seeds = Arc::new(Mutex::new(Vec::new()));
+    let batch_sizes = Arc::new(Mutex::new(Vec::new()));
+    let prompt_count = Arc::new(AtomicUsize::new(0));
+    let jobs: Arc<Mutex<HashMap<String, (i64, std::time::Instant)>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    let seeds_bg = seeds.clone();
+    let batch_bg = batch_sizes.clone();
+    let count_bg = prompt_count.clone();
+    let jobs_bg = jobs.clone();
+    std::thread::spawn(move || {
+        listener.set_nonblocking(false).ok();
+        for incoming in listener.incoming() {
+            let Ok(mut sock) = incoming else { continue };
+            let req = read_http(&mut sock);
+            let path = http_path(&req);
+            if path.starts_with("/system_stats") {
+                write_http_text(&mut sock, 200, r#"{"system":"mock"}"#);
+                continue;
+            }
+            if path.starts_with("/upload/image") {
+                write_http_text(&mut sock, 200, r#"{"name":"ref.png"}"#);
+                continue;
+            }
+            if path.starts_with("/interrupt") {
+                write_http_text(&mut sock, 200, r#"{"ok":true}"#);
+                continue;
+            }
+            if path.starts_with("/prompt") {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(http_body(&req)).unwrap_or(serde_json::Value::Null);
+                let workflow = parsed.get("prompt").cloned().unwrap_or(serde_json::Value::Null);
+                let seed = extract_seed(&workflow);
+                let batch = extract_batch_size(&workflow);
+                seeds_bg.lock().unwrap().push(seed);
+                batch_bg.lock().unwrap().push(batch);
+                let n = count_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                let prompt_id = format!("prompt-{n}");
+                jobs_bg
+                    .lock()
+                    .unwrap()
+                    .insert(prompt_id.clone(), (seed, std::time::Instant::now()));
+                write_http_text(
+                    &mut sock,
+                    200,
+                    &format!(r#"{{"prompt_id":"{prompt_id}"}}"#),
+                );
+                continue;
+            }
+            if let Some(prompt_id) = path.strip_prefix("/history/") {
+                let prompt_id = prompt_id.split('?').next().unwrap_or(prompt_id);
+                let job = jobs_bg.lock().unwrap().get(prompt_id).copied();
+                let Some((seed, started)) = job else {
+                    write_http_text(&mut sock, 200, "{}");
+                    continue;
+                };
+                let n: usize = prompt_id
+                    .trim_start_matches("prompt-")
+                    .parse()
+                    .unwrap_or(0);
+                if let MockComfyMode::FailOnPrompt(fail_at) = mode {
+                    if n == fail_at {
+                        let body = format!(
+                            r#"{{"{prompt_id}":{{"status":{{"status_str":"error","completed":true,"messages":[["execution_error","mock fail"]]}},"outputs":{{}}}}}}"#
+                        );
+                        write_http_text(&mut sock, 200, &body);
+                        continue;
+                    }
+                }
+                if let MockComfyMode::HoldMs(ms) = mode {
+                    if started.elapsed() < std::time::Duration::from_millis(ms) {
+                        let body = format!(
+                            r#"{{"{prompt_id}":{{"status":{{"status_str":"running","completed":false}},"outputs":{{}}}}}}"#
+                        );
+                        write_http_text(&mut sock, 200, &body);
+                        continue;
+                    }
+                }
+                let filename = format!("star_canvas_{seed}.png");
+                let body = format!(
+                    r#"{{"{prompt_id}":{{"status":{{"status_str":"success","completed":true}},"outputs":{{"10":{{"images":[{{"filename":"{filename}","subfolder":"","type":"output"}}]}}}}}}}}"#
+                );
+                write_http_text(&mut sock, 200, &body);
+                continue;
+            }
+            if path.starts_with("/view") {
+                let filename = path
+                    .split("filename=")
+                    .nth(1)
+                    .unwrap_or("")
+                    .split('&')
+                    .next()
+                    .unwrap_or("");
+                let seed = filename
+                    .trim_start_matches("star_canvas_")
+                    .trim_end_matches(".png")
+                    .parse::<i64>()
+                    .unwrap_or(0);
+                write_http_bytes(&mut sock, 200, &png_for_seed(seed));
+                continue;
+            }
+            write_http_text(&mut sock, 404, r#"{"error":"not found"}"#);
+        }
+    });
+
+    MockComfy {
+        base: format!("http://127.0.0.1:{port}"),
+        seeds,
+        batch_sizes,
+        prompt_count,
+    }
+}
+
+fn with_comfy_mock<T>(mode: MockComfyMode, f: impl FnOnce(&MockComfy) -> T) -> T {
+    let _lock = comfy_test_lock();
+    let mock = spawn_comfy(mode);
+    std::env::set_var("STAR_CANVAS_COMFY_URL", &mock.base);
+    std::env::set_var("STAR_CANVAS_COMFY_POLL_MS", "20");
+    std::env::set_var("STAR_CANVAS_COMFY_TIMEOUT_MS", "8000");
+    let _env = ComfyEnvGuard;
+    f(&mock)
+}
+
+fn write_ref_png(database: &Db, board_id: &str, node_id: &str) {
+    let png = sample_png_pixels(32, 24);
+    let dir = database.data_dir.join("media").join(board_id);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(format!("{node_id}.png")), png).unwrap();
+}
+
+fn enqueue_comfy(
+    database: &Db,
+    board_id: &str,
+    prompt: &str,
+    count: i64,
+    refs: &[String],
+) -> (String, String) {
+    let enqueued = ranmiki_canvas_lib::enqueue_media_message(
+        database,
+        board_id,
+        prompt,
+        refs,
+        "image",
+        "1:1",
+        count,
+        "medium",
+        Some("comfy"),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    (
+        enqueued["taskId"].as_str().unwrap().to_string(),
+        enqueued["taskNodeId"].as_str().unwrap().to_string(),
+    )
+}
+
+fn result_nodes(database: &Db, board_id: &str, task_id: &str) -> Vec<CanvasNode> {
+    let conn = database.lock();
+    let data = db::get_board_data(&conn, board_id).unwrap();
+    let mut nodes: Vec<_> = data
+        .nodes
+        .into_iter()
+        .filter(|node| node.task_id.as_deref() == Some(task_id) && node.kind == "image")
+        .collect();
+    nodes.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap());
+    nodes
+}
+
+fn rects_overlap(a: &CanvasNode, b: &CanvasNode) -> bool {
+    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+}
+
+fn media_files_for_board(database: &Db, board_id: &str) -> Vec<PathBuf> {
+    walk_files(&database.data_dir.join("media").join(board_id))
+}
+
+#[test]
+fn comfy_count_one_matches_single_image_pipeline() {
+    with_comfy_mock(MockComfyMode::Ok, |mock| {
+        let dir = tmp_dir("comfy-count-1");
+        let database = Db::open(&dir).unwrap();
+        let board_id = "board-comfy-1";
+        {
+            let conn = database.lock();
+            db::create_board(&conn, board_id, "Comfy 单张", 1).unwrap();
+            db::upsert_node(&conn, &sample_node(board_id, "ref-s1", "参考S1")).unwrap();
+        }
+        write_ref_png(&database, board_id, "ref-s1");
+
+        let (task_id, _) = enqueue_comfy(
+            &database,
+            board_id,
+            "画一张星空",
+            1,
+            &["ref-s1".into()],
+        );
+        ranmiki_canvas_lib::queue::run_image_task(&database, &task_id, None).unwrap();
+
+        let conn = database.lock();
+        let task = db::get_task(&conn, &task_id).unwrap().unwrap();
+        assert_eq!(task.status, "completed", "{:?}", task.error);
+        assert_eq!(task.count, 1);
+        assert_eq!(task.result_node_ids.len(), 1);
+        drop(conn);
+
+        let results = result_nodes(&database, board_id, &task_id);
+        assert_eq!(results.len(), 1, "count=1 仍只落 1 个结果节点");
+        let node = &results[0];
+        assert!(node.image_blob_key.is_some());
+        assert!(node.thumb_blob_key.is_some(), "缩略图应落盘");
+        let original = media_files_for_board(&database, board_id)
+            .into_iter()
+            .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(&node.id))
+            .expect("原图文件应在 media 目录");
+        assert!(original.is_file());
+        let thumb = database
+            .data_dir
+            .join("media")
+            .join(board_id)
+            .join("thumb")
+            .join(format!("{}.webp", node.id));
+        assert!(thumb.is_file(), "缩略图文件应存在");
+
+        let conn = database.lock();
+        let data = db::get_board_data(&conn, board_id).unwrap();
+        assert!(
+            data.edges.iter().any(|edge| {
+                edge.from_id == "ref-s1" && edge.to_id == node.id && edge.label == "参考"
+            }),
+            "参考节点应连到结果节点"
+        );
+        assert_eq!(mock.prompt_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(mock.batch_sizes.lock().unwrap().as_slice(), &[1]);
+        assert_eq!(mock.seeds.lock().unwrap().len(), 1);
+    });
+}
+
+#[test]
+fn comfy_count_three_lands_distinct_non_overlapping_results() {
+    with_comfy_mock(MockComfyMode::Ok, |mock| {
+        let dir = tmp_dir("comfy-count-3");
+        let database = Db::open(&dir).unwrap();
+        let board_id = "board-comfy-3";
+        {
+            let conn = database.lock();
+            db::create_board(&conn, board_id, "Comfy 三张", 1).unwrap();
+            db::upsert_node(&conn, &sample_node(board_id, "ref-s1", "参考S1")).unwrap();
+        }
+        write_ref_png(&database, board_id, "ref-s1");
+
+        let (task_id, task_node_id) = enqueue_comfy(
+            &database,
+            board_id,
+            "画三张",
+            3,
+            &["ref-s1".into()],
+        );
+        ranmiki_canvas_lib::queue::run_image_task(&database, &task_id, None).unwrap();
+
+        let conn = database.lock();
+        let task = db::get_task(&conn, &task_id).unwrap().unwrap();
+        assert_eq!(task.status, "completed", "{:?}", task.error);
+        assert_eq!(task.count, 3);
+        assert_eq!(task.result_node_ids.len(), 3);
+        drop(conn);
+
+        let results = result_nodes(&database, board_id, &task_id);
+        assert_eq!(results.len(), 3);
+        for (i, node) in results.iter().enumerate() {
+            assert_eq!(node.board_id, board_id);
+            assert!(node.image_blob_key.is_some());
+            assert!(node.thumb_blob_key.is_some());
+            if i == 0 {
+                assert_eq!(node.title, "生成结果");
+            } else {
+                assert_eq!(node.title, format!("生成结果 {}", i + 1));
+            }
+        }
+        for i in 0..results.len() {
+            for j in (i + 1)..results.len() {
+                assert!(
+                    !rects_overlap(&results[i], &results[j]),
+                    "结果节点不能重叠: {} vs {}",
+                    results[i].id,
+                    results[j].id
+                );
+            }
+        }
+
+        let conn = database.lock();
+        let data = db::get_board_data(&conn, board_id).unwrap();
+        for node in &results {
+            assert!(
+                data.edges.iter().any(|edge| {
+                    edge.from_id == "ref-s1" && edge.to_id == node.id && edge.label == "参考"
+                }),
+                "每张结果都要有血缘边"
+            );
+        }
+        let task_node = data.nodes.iter().find(|n| n.id == task_node_id).unwrap();
+        assert!(
+            results.iter().all(|node| node.x >= task_node.x),
+            "结果应落在任务卡附近而不是跑到别的板"
+        );
+        drop(conn);
+
+        let seeds = mock.seeds.lock().unwrap().clone();
+        assert_eq!(seeds.len(), 3, "应提交 3 次，每次一个种子");
+        assert_eq!(seeds[1], seeds[0] + 1);
+        assert_eq!(seeds[2], seeds[0] + 2);
+        assert_eq!(mock.batch_sizes.lock().unwrap().as_slice(), &[1, 1, 1]);
+
+        let mut blobs = Vec::new();
+        for node in &results {
+            let bytes = ranmiki_canvas_lib::media::read_blob(
+                &database.data_dir,
+                node.image_blob_key.as_deref().unwrap(),
+            )
+            .unwrap();
+            blobs.push(bytes);
+        }
+        assert_ne!(blobs[0], blobs[1]);
+        assert_ne!(blobs[1], blobs[2]);
+        assert_ne!(blobs[0], blobs[2]);
+    });
+}
+
+#[test]
+fn comfy_midway_failure_marks_failed_without_orphans() {
+    with_comfy_mock(MockComfyMode::FailOnPrompt(2), |_mock| {
+        let dir = tmp_dir("comfy-fail-mid");
+        let database = Db::open(&dir).unwrap();
+        let board_id = "board-comfy-fail";
+        {
+            let conn = database.lock();
+            db::create_board(&conn, board_id, "Comfy 中途失败", 1).unwrap();
+        }
+        let (task_id, task_node_id) =
+            enqueue_comfy(&database, board_id, "会失败的三张", 3, &[]);
+        ranmiki_canvas_lib::queue::run_image_task(&database, &task_id, None).unwrap();
+
+        let conn = database.lock();
+        let task = db::get_task(&conn, &task_id).unwrap().unwrap();
+        assert_eq!(task.status, "failed");
+        assert!(
+            task.error.as_deref().unwrap_or("").contains("ComfyUI"),
+            "失败原因应保留: {:?}",
+            task.error
+        );
+        assert!(task.result_node_ids.is_empty());
+        let data = db::get_board_data(&conn, board_id).unwrap();
+        assert_eq!(data.nodes.len(), 1, "只该留下任务卡");
+        assert_eq!(data.nodes[0].id, task_node_id);
+        assert!(data.edges.is_empty());
+        drop(conn);
+
+        let leftovers: Vec<_> = media_files_for_board(&database, board_id)
+            .into_iter()
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("gen-")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "失败后不能留下结果媒体: {leftovers:?}"
+        );
+    });
+}
+
+#[test]
+fn comfy_count_clamps_non_positive_and_too_large() {
+    assert_eq!(ranmiki_canvas_lib::comfy::clamp_count(0), 1);
+    assert_eq!(ranmiki_canvas_lib::comfy::clamp_count(-3), 1);
+    assert_eq!(ranmiki_canvas_lib::comfy::clamp_count(99), 8);
+
+    with_comfy_mock(MockComfyMode::Ok, |mock| {
+        let dir = tmp_dir("comfy-clamp");
+        let database = Db::open(&dir).unwrap();
+        let board_id = "board-comfy-clamp";
+        {
+            let conn = database.lock();
+            db::create_board(&conn, board_id, "Comfy 夹取", 1).unwrap();
+        }
+
+        let (low_id, _) = enqueue_comfy(&database, board_id, "零张应收成一张", 0, &[]);
+        {
+            let conn = database.lock();
+            let task = db::get_task(&conn, &low_id).unwrap().unwrap();
+            assert_eq!(task.count, 1, "count<=0 应写成 1");
+        }
+        ranmiki_canvas_lib::queue::run_image_task(&database, &low_id, None).unwrap();
+        assert_eq!(result_nodes(&database, board_id, &low_id).len(), 1);
+
+        let (high_id, _) = enqueue_comfy(&database, board_id, "太多应收成上限", 99, &[]);
+        {
+            let conn = database.lock();
+            let task = db::get_task(&conn, &high_id).unwrap().unwrap();
+            assert_eq!(task.count, 8, "过大 count 应收到上限 8");
+        }
+        ranmiki_canvas_lib::queue::run_image_task(&database, &high_id, None).unwrap();
+        assert_eq!(result_nodes(&database, board_id, &high_id).len(), 8);
+        assert_eq!(
+            mock.prompt_count.load(std::sync::atomic::Ordering::SeqCst),
+            9,
+            "1 + 8 次提交"
+        );
+    });
+}
+
+#[test]
+fn comfy_cancel_between_iterations_leaves_no_result_nodes() {
+    with_comfy_mock(MockComfyMode::HoldMs(250), |_mock| {
+        let dir = tmp_dir("comfy-cancel");
+        let database = Db::open(&dir).unwrap();
+        let board_id = "board-comfy-cancel";
+        {
+            let conn = database.lock();
+            db::create_board(&conn, board_id, "Comfy 取消", 1).unwrap();
+        }
+        let (task_id, _) = enqueue_comfy(&database, board_id, "取消多张", 3, &[]);
+        let db_bg = database.clone();
+        let task_bg = task_id.clone();
+        let handle = std::thread::spawn(move || {
+            ranmiki_canvas_lib::queue::run_image_task(&db_bg, &task_bg, None)
+        });
+
+        let started = std::time::Instant::now();
+        loop {
+            let status = {
+                let conn = database.lock();
+                db::get_task(&conn, &task_id)
+                    .unwrap()
+                    .map(|task| task.status)
+                    .unwrap_or_default()
+            };
+            if status == "generating" || started.elapsed() > std::time::Duration::from_secs(3) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        {
+            let conn = database.lock();
+            let mut task = db::get_task(&conn, &task_id).unwrap().unwrap();
+            task.status = "cancelled".into();
+            db::upsert_task(&conn, &task).unwrap();
+        }
+        handle.join().unwrap().unwrap();
+
+        let conn = database.lock();
+        let task = db::get_task(&conn, &task_id).unwrap().unwrap();
+        assert_eq!(task.status, "cancelled");
+        assert!(task.result_node_ids.is_empty());
+        drop(conn);
+        assert!(result_nodes(&database, board_id, &task_id).is_empty());
+    });
+}
+
+#[test]
+fn draft_task_stores_clamped_count() {
+    let dir = tmp_dir("draft-count");
+    let database = Db::open(&dir).unwrap();
+    let board_id = "board-draft-count";
+    let draft_id = {
+        let conn = database.lock();
+        db::create_board(&conn, board_id, "草稿数量", 1).unwrap();
+        ranmiki_canvas_lib::create_task_draft_in(&conn, board_id, 10.0, 10.0, &[]).unwrap()
+    };
+    let task_id = {
+        let conn = database.lock();
+        ranmiki_canvas_lib::start_task_draft(
+            &conn, board_id, &draft_id, "草稿三张", "1:1", 3, None,
+        )
+        .unwrap()
+    };
+    let conn = database.lock();
+    let task = db::get_task(&conn, &task_id).unwrap().unwrap();
+    assert_eq!(task.count, 3);
+    assert_eq!(task.provider.as_deref(), Some("comfy"));
 }
 

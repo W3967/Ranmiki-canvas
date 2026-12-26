@@ -35,6 +35,10 @@ fn set_task_status(
     let Some(mut task) = db::get_task(&conn, task_id)? else {
         return Err(format!("任务 {task_id} 不存在"));
     };
+    // 用户已经点了取消：后面的 generating / completed / failed 都不能把 cancelled 盖掉。
+    if task.status == "cancelled" && status != "cancelled" {
+        return Ok(());
+    }
     task.status = status.to_string();
     task.error = error.map(|e| e.to_string());
     if let Some(ids) = result_ids {
@@ -46,6 +50,15 @@ fn set_task_status(
         task.wake_state = "queued".into();
     }
     db::upsert_task(&conn, &task)
+}
+
+fn task_is_cancelled(db: &Db, task_id: &str) -> bool {
+    let conn = db.lock();
+    db::get_task(&conn, task_id)
+        .ok()
+        .flatten()
+        .map(|task| task.status == "cancelled")
+        .unwrap_or(false)
 }
 
 /// 把参考图的字节读出来（给 ComfyUI / 豆包客户端上传用）。
@@ -192,7 +205,7 @@ pub fn run_image_task(
     }
     .ok_or_else(|| format!("任务 {task_id} 不存在"))?;
 
-    // 已经终态的不重跑（防重复）
+    // 已经终态的不重跑（防重复）。取消也是终态。
     if task.status != "pending" && task.status != "generating" {
         return Ok(());
     }
@@ -201,6 +214,9 @@ pub fn run_image_task(
     }
 
     set_task_status(db, task_id, "generating", None, None)?;
+    if task_is_cancelled(db, task_id) {
+        return Ok(());
+    }
 
     let result = (|| -> Result<Vec<(Vec<u8>, String)>, String> {
         let refs = collect_ref_images(db, &task.board_id, &task.ref_node_ids)?;
@@ -220,6 +236,7 @@ pub fn run_image_task(
 
         let ratio = task.ratio.clone().unwrap_or_else(|| "1:1".into());
         let seed = (now_ms() % 1_000_000) as i64;
+        let count = comfy::clamp_count(task.count);
         // 通道分派：comfy（本机）与 doubao（火山方舟）。
         // dashscope 待接；gemini 在 P007B 的后续。
         let provider = task.provider.as_deref().unwrap_or("comfy");
@@ -231,8 +248,9 @@ pub fn run_image_task(
                     ratio: ratio.clone(),
                     ref_images: refs.clone(),
                     seed,
+                    count,
                 };
-                comfy::generate(&config, &req)?
+                comfy::generate_with_cancel(&config, &req, &|| task_is_cancelled(db, task_id))?
                     .into_iter()
                     .map(|img| (img.bytes, img.mime))
                     .collect()
@@ -276,6 +294,9 @@ pub fn run_image_task(
 
     match result {
         Ok(images) => {
+            if task_is_cancelled(db, task_id) {
+                return Ok(());
+            }
             if images.is_empty() {
                 let _ = set_task_status(db, task_id, "failed", Some("生图通道没有返回图片"), None);
                 notify(&app, "生成失败", "生图通道没有返回图片");
@@ -283,20 +304,33 @@ pub fn run_image_task(
             }
             let mut created = Vec::new();
             for (index, (bytes, mime)) in images.into_iter().enumerate() {
+                if task_is_cancelled(db, task_id) {
+                    rollback_result_nodes(db, &task.board_id, &created);
+                    return Ok(());
+                }
                 match land_result_node(db, &task, &bytes, &mime, index) {
                     Ok(node_id) => created.push(node_id),
                     Err(err) => {
+                        // 半截落盘不能留：已建节点、连线、媒体一并撤掉，任务标失败。
+                        rollback_result_nodes(db, &task.board_id, &created);
                         let _ = set_task_status(db, task_id, "failed", Some(&err), None);
                         notify(&app, "生成失败", &err);
                         return Ok(());
                     }
                 }
             }
+            if task_is_cancelled(db, task_id) {
+                rollback_result_nodes(db, &task.board_id, &created);
+                return Ok(());
+            }
             set_task_status(db, task_id, "completed", None, Some(created))?;
             // 出图要一两分钟，用户切走了也该知道好了
             notify(&app, "未晞画好了", "结果已经放回画布了，点开看看");
         }
         Err(err) => {
+            if task_is_cancelled(db, task_id) || err.contains("任务已取消") {
+                return Ok(());
+            }
             // 失败原因原文保留，前端任务卡直接显示
             let _ = set_task_status(db, task_id, "failed", Some(&err), None);
             notify(&app, "生成失败", &clip_for_notify(&err));
@@ -315,6 +349,32 @@ fn clip_for_notify(text: &str) -> String {
     }
 }
 
+/// 生成失败或中途取消时，把已经落下的结果节点和媒体撤掉，不留半截画布。
+fn rollback_result_nodes(db: &Db, board_id: &str, node_ids: &[String]) {
+    if node_ids.is_empty() {
+        return;
+    }
+    let keys: Vec<String> = {
+        let conn = db.lock();
+        let mut keys = Vec::new();
+        for id in node_ids {
+            if let Ok(Some(node)) = db::get_node(&conn, board_id, id) {
+                if let Some(key) = node.image_blob_key {
+                    keys.push(key);
+                }
+                if let Some(key) = node.thumb_blob_key {
+                    keys.push(key);
+                }
+            }
+        }
+        let _ = db::delete_nodes(&conn, board_id, node_ids);
+        keys
+    };
+    for key in keys {
+        let _ = media::delete_blob(&db.data_dir, &key);
+    }
+}
+
 /// 把一张结果图落成节点：存媒体 → 建缩略图 → 建节点 → 连参考线。
 fn land_result_node(
     db: &Db,
@@ -329,12 +389,13 @@ fn land_result_node(
     // P021：缩略图生成失败**不该让整张图丢掉** —— 豆包偶尔给 image crate 不认的格式
     // （gif/avif），以前这里 `?` 一失败，整次生成都算失败。现在退回「用原图显示」。
     let thumb_key = match media::make_thumbnail(bytes, media::THUMB_MAX_DIM) {
-        Ok(thumb) => Some(media::save_thumbnail(
-            &db.data_dir,
-            &task.board_id,
-            &node_id,
-            &thumb,
-        )?),
+        Ok(thumb) => match media::save_thumbnail(&db.data_dir, &task.board_id, &node_id, &thumb) {
+            Ok(key) => Some(key),
+            Err(err) => {
+                let _ = media::delete_blob(&db.data_dir, &original_key);
+                return Err(err);
+            }
+        },
         Err(err) => {
             eprintln!("[queue] 缩略图没生成，节点直接用原图: {err}");
             None
@@ -364,8 +425,8 @@ fn land_result_node(
         h,
         z: max_z + 1 + index as i64,
         preset_key: None,
-        image_blob_key: Some(original_key),
-        thumb_blob_key: thumb_key,
+        image_blob_key: Some(original_key.clone()),
+        thumb_blob_key: thumb_key.clone(),
         orig_filename: Some(format!("{node_id}.{ext}")),
         mime: Some(mime.to_string()),
         natural_w: Some(natural_w),
@@ -386,17 +447,29 @@ fn land_result_node(
         generated_at: Some(now_ms()),
     };
 
-    let conn = db.lock();
-    db::upsert_node(&conn, &node)?;
-    // 血缘：每个参考节点 → 结果节点。
-    // 资产库来的参考（`asset:xxx`）不是画布节点，不建边，否则会留下悬空连线。
-    for from in &task.ref_node_ids {
-        if from.starts_with("asset:") {
-            continue;
+    let write = (|| -> Result<(), String> {
+        let conn = db.lock();
+        db::upsert_node(&conn, &node)?;
+        // 血缘：每个参考节点 → 结果节点。
+        // 资产库来的参考（`asset:xxx`）不是画布节点，不建边，否则会留下悬空连线。
+        for from in &task.ref_node_ids {
+            if from.starts_with("asset:") {
+                continue;
+            }
+            db::create_edge(&conn, &task.board_id, from, &node_id, "参考")?;
         }
-        db::create_edge(&conn, &task.board_id, from, &node_id, "参考")?;
+        db::touch_board(&conn, &task.board_id, now_ms())?;
+        Ok(())
+    })();
+    if let Err(err) = write {
+        let _ = media::delete_blob(&db.data_dir, &original_key);
+        if let Some(key) = thumb_key.as_deref() {
+            let _ = media::delete_blob(&db.data_dir, key);
+        }
+        let conn = db.lock();
+        let _ = db::delete_nodes(&conn, &task.board_id, &[node_id]);
+        return Err(err);
     }
-    db::touch_board(&conn, &task.board_id, now_ms())?;
     Ok(node_id)
 }
 

@@ -446,6 +446,7 @@ export interface StarCanvasApi {
     nodeId: string;
     prompt: string;
     ratio: string;
+    count?: number;
     channel?: string;
   }): Promise<{ taskId: string }>;
 }
@@ -960,6 +961,7 @@ function createTauriApi(): StarCanvasApi {
         nodeId: args.nodeId,
         prompt: args.prompt,
         ratio: args.ratio,
+        count: args.count ?? 1,
         channel: args.channel ?? "comfy",
       });
     },

@@ -2773,6 +2773,7 @@ export function App() {
           nodeId: node.id,
           prompt: body,
           ratio,
+          count: 1,
           channel: quickChannel,
         });
         await invalidateBoard(boardId);

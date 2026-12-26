@@ -29,12 +29,26 @@ impl ComfyConfig {
             .and_then(|raw| raw.parse::<u64>().ok())
             // 参考图模式实测 132s，留足余量
             .unwrap_or(300_000);
+        // 测试里把轮询间隔压到几十毫秒，避免 mock 服务器上空等 3 秒。
+        let poll_ms = std::env::var("STAR_CANVAS_COMFY_POLL_MS")
+            .ok()
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .unwrap_or(3_000)
+            .max(10);
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             timeout: Duration::from_millis(timeout_ms),
-            poll_interval: Duration::from_secs(3),
+            poll_interval: Duration::from_millis(poll_ms),
         }
     }
+}
+
+/// 一次任务最多出几张。和豆包客户端通道 `1..=8` 对齐；抽屉 UI 目前只给 1–4。
+pub const MAX_IMAGE_COUNT: i64 = 8;
+
+/// `count <= 0` 收成 1，过大收到 `MAX_IMAGE_COUNT`。
+pub fn clamp_count(count: i64) -> i64 {
+    count.clamp(1, MAX_IMAGE_COUNT)
 }
 
 pub struct ComfyRequest {
@@ -43,6 +57,8 @@ pub struct ComfyRequest {
     /// 参考图原始字节，按顺序使用（当前工作流只吃第一张）
     pub ref_images: Vec<(String, Vec<u8>)>, // (filename, bytes)
     pub seed: i64,
+    /// 想要几张。实现是**顺序提交 count 次、每次换种子**，不是改工作流 `batch_size`。
+    pub count: i64,
 }
 
 pub struct GeneratedImage {
@@ -202,10 +218,23 @@ fn submit(config: &ComfyConfig, workflow: &Value) -> Result<String, String> {
         .ok_or_else(|| format!("ComfyUI 没有返回 prompt_id: {}", clip(&text, 200)))
 }
 
+/// 打断 ComfyUI 当前正在跑的那一项。失败不致命：取消路径以任务状态为准。
+fn interrupt(config: &ComfyConfig) {
+    let _ = agent(config).post(&url(config, "/interrupt")).call();
+}
+
 /// 轮询到完成，返回 history 里该 prompt 的那一段。
-fn wait_history(config: &ComfyConfig, prompt_id: &str) -> Result<Value, String> {
+fn wait_history(
+    config: &ComfyConfig,
+    prompt_id: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Value, String> {
     let start = Instant::now();
     loop {
+        if cancelled() {
+            interrupt(config);
+            return Err("任务已取消".into());
+        }
         if start.elapsed() > config.timeout {
             return Err(format!(
                 "ComfyUI 超时（{} 秒）没有出图",
@@ -232,6 +261,17 @@ fn wait_history(config: &ComfyConfig, prompt_id: &str) -> Result<Value, String> 
             .map_err(|e| format!("读历史响应失败: {e}"))?;
         let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if let Some(entry) = parsed.get(prompt_id) {
+            let status_str = entry
+                .pointer("/status/status_str")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if status_str.eq_ignore_ascii_case("error") {
+                let detail = entry
+                    .pointer("/status/messages")
+                    .map(|v| clip(&v.to_string(), 240))
+                    .unwrap_or_else(|| "ComfyUI 执行失败".into());
+                return Err(format!("ComfyUI 执行失败: {detail}"));
+            }
             // status.completed 为 false 时还在跑
             let completed = entry
                 .pointer("/status/completed")
@@ -310,15 +350,36 @@ fn urlencode(raw: &str) -> String {
 }
 
 /// 跑一次生成。参考图按顺序上传，当前工作流只用第一张。
+///
+/// `count > 1` 时**顺序提交多次**，每次 `seed + i`，工作流仍保持 `batch_size = 1`。
+/// 原因见 `docs/P023-ComfyUI多张生成记录.md`：本机 8GB 卡上 Krea 2 一次一张已经吃满显存，
+/// 且风格参考工作流走 `RandomNoise` + `SamplerCustomAdvanced`，改 `batch_size` 并不能
+/// 保证每张图种子不同、也不保证两套图都能跑。
 pub fn generate(config: &ComfyConfig, req: &ComfyRequest) -> Result<Vec<GeneratedImage>, String> {
+    generate_with_cancel(config, req, &|| false)
+}
+
+/// 与 [`generate`] 相同，但每轮提交前、以及轮询期间会问一次 `cancelled`。
+pub fn generate_with_cancel(
+    config: &ComfyConfig,
+    req: &ComfyRequest,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<GeneratedImage>, String> {
+    if cancelled() {
+        return Err("任务已取消".into());
+    }
     if !is_online(config) {
         return Err("ComfyUI 没在运行（127.0.0.1:8188 连不上）".into());
     }
     let (width, height) = size_for_ratio(&req.ratio);
+    let want = clamp_count(req.count) as usize;
 
-    // 参考图：依次上传，只有第一张进工作流
+    // 参考图：依次上传一次，后续各轮复用 ComfyUI 返回的文件名。只有第一张进工作流。
     let mut uploaded: Option<String> = None;
     for (filename, bytes) in &req.ref_images {
+        if cancelled() {
+            return Err("任务已取消".into());
+        }
         let safe = safe_filename(filename);
         let remote = upload_image(config, &safe, bytes)?;
         if uploaded.is_none() {
@@ -326,14 +387,37 @@ pub fn generate(config: &ComfyConfig, req: &ComfyRequest) -> Result<Vec<Generate
         }
     }
 
-    let workflow = match uploaded.as_deref() {
-        Some(ref_name) => style_workflow(&req.prompt, ref_name, width, height, req.seed),
-        None => txt2img_workflow(&req.prompt, width, height, req.seed),
-    };
-
-    let prompt_id = submit(config, &workflow)?;
-    let entry = wait_history(config, &prompt_id)?;
-    collect_images(config, &entry)
+    let mut out = Vec::with_capacity(want);
+    for i in 0..want {
+        if cancelled() {
+            interrupt(config);
+            return Err("任务已取消".into());
+        }
+        let seed = req.seed.wrapping_add(i as i64);
+        let workflow = match uploaded.as_deref() {
+            Some(ref_name) => style_workflow(&req.prompt, ref_name, width, height, seed),
+            None => txt2img_workflow(&req.prompt, width, height, seed),
+        };
+        let prompt_id = submit(config, &workflow)?;
+        let entry = wait_history(config, &prompt_id, cancelled)?;
+        let mut images = collect_images(config, &entry)?;
+        if images.is_empty() {
+            return Err("ComfyUI 跑完了但没输出图片".into());
+        }
+        out.append(&mut images);
+        if out.len() >= want {
+            break;
+        }
+    }
+    if out.len() < want {
+        return Err(format!(
+            "ComfyUI 只出了 {} 张，这次要 {} 张",
+            out.len(),
+            want
+        ));
+    }
+    out.truncate(want);
+    Ok(out)
 }
 
 /// 把外部文件名收敛成 ComfyUI 能接受的 ASCII 名字（避免中文/空格带来的转义问题）。

@@ -1096,6 +1096,11 @@ export function ChatDrawer({
                     豆包一次可能出多张；够 {count} 张就停，不够才自动补发（每次补发算一次额度）
                   </p>
                 )}
+                {mode === "image" && channel === "comfy" && count > 1 && (
+                  <p className="text-[11px] leading-relaxed text-[var(--dim)]">
+                    本机 ComfyUI 会按张依次生成 {count} 张，每张换一个种子，避免一次占满显存
+                  </p>
+                )}
               </div>
             )}
           </div>
