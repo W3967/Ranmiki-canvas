@@ -46,7 +46,7 @@ import { InlineComposer } from "./InlineComposer";
 import { GeneratingOverlay } from "./lib/GeneratingOverlay";
 import { ASSET_DRAG_TYPE } from "./lib/assetDrag";
 import { listen } from "@tauri-apps/api/event";
-import { save } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   ChatDrawer,
   TASK_STATUS_META,
@@ -4570,6 +4570,64 @@ export function App() {
           }}
           onDeleteBoard={(item) => {
             setBoardDialog({ mode: "delete", boardId: item.id, title: item.title });
+          }}
+          onDuplicateBoard={(item) => {
+            void api
+              .duplicateBoard({ boardId: item.id })
+              .then(async (created) => {
+                const list = await api.listBoards({});
+                queryClient.setQueryData(["boards"], list);
+                switchBoard(created.id);
+                showNotice(`已复制为「${created.title}」`);
+              })
+              .catch((error: unknown) => {
+                showNotice(
+                  `没复制成:${error instanceof Error ? error.message : String(error)}`,
+                  "error",
+                );
+              });
+          }}
+          onExportBoard={(item) => {
+            void (async () => {
+              try {
+                const dest = await save({
+                  defaultPath: `${item.title}.ranmiki-board.zip`,
+                  title: "导出画布",
+                  filters: [{ name: "星空画布单板", extensions: ["zip"] }],
+                });
+                if (!dest) return;
+                await api.exportBoard({ boardId: item.id, dest });
+                showNotice(`画布已导出:${dest}`);
+              } catch (error) {
+                showNotice(
+                  `没导出成:${error instanceof Error ? error.message : String(error)}`,
+                  "error",
+                );
+              }
+            })();
+          }}
+          onImportBoard={() => {
+            void (async () => {
+              try {
+                const picked = await open({
+                  multiple: false,
+                  title: "导入画布",
+                  filters: [{ name: "星空画布单板", extensions: ["zip"] }],
+                });
+                const src = Array.isArray(picked) ? picked[0] : picked;
+                if (!src) return;
+                const created = await api.importBoard({ src });
+                const list = await api.listBoards({});
+                queryClient.setQueryData(["boards"], list);
+                switchBoard(created.id);
+                showNotice(`已导入「${created.title}」`);
+              } catch (error) {
+                showNotice(
+                  `没导入成:${error instanceof Error ? error.message : String(error)}`,
+                  "error",
+                );
+              }
+            })();
           }}
           canUndo={canUndo}
           canRedo={canRedo}

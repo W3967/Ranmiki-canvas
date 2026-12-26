@@ -164,6 +164,14 @@ export interface BoardMeta {
   archived: boolean;
 }
 
+/** P026：单板导出结果。 */
+export interface BoardArchiveInfo {
+  path: string;
+  bytes: number;
+  boardId: string;
+  fileCount: number;
+}
+
 export interface UpdateNodeArgs {
   boardId: string;
   id: string;
@@ -328,6 +336,12 @@ export interface StarCanvasApi {
   createBoard(args: { title: string }): Promise<BoardMeta>;
   renameBoard(args: { boardId: string; title: string }): Promise<{ ok: true }>;
   deleteBoard(args: { boardId: string }): Promise<{ ok: true }>;
+  /** P026：复制一块画布，返回新板。默认标题是「原名 副本」。 */
+  duplicateBoard(args: { boardId: string; title?: string }): Promise<BoardMeta>;
+  /** P026：把单板导出到 dest（保存框由前端先弹）。 */
+  exportBoard(args: { boardId: string; dest: string }): Promise<BoardArchiveInfo>;
+  /** P026：从单板归档导入，永远新建画布。 */
+  importBoard(args: { src: string }): Promise<BoardMeta>;
   /** 弹出设定集文件框。取消返回 null，Promise 总会结束。 */
   pickPresetZip(args: Record<string, never>): Promise<string | null>;
   getBoard(args: { boardId: string }): Promise<Board>;
@@ -595,6 +609,24 @@ function createTauriApi(): StarCanvasApi {
     async deleteBoard(args) {
       await invoke("delete_board", { id: args.boardId });
       return { ok: true as const };
+    },
+
+    async duplicateBoard(args) {
+      return invoke<BoardMeta>("duplicate_board", {
+        boardId: args.boardId,
+        title: args.title ?? null,
+      });
+    },
+
+    async exportBoard(args) {
+      return invoke<BoardArchiveInfo>("export_board", {
+        boardId: args.boardId,
+        dest: args.dest,
+      });
+    },
+
+    async importBoard(args) {
+      return invoke<BoardMeta>("import_board", { src: args.src });
     },
 
     async pickPresetZip() {

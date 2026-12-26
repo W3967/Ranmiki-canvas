@@ -5,6 +5,7 @@
 //   2. 杀进程重开数据完整（用"关连接再新开"等价模拟进程重启）
 //   3. 迁移前后表结构 diff
 use ranmiki_canvas_lib::backup;
+use ranmiki_canvas_lib::board_io;
 use ranmiki_canvas_lib::db::{self, CanvasEdge, CanvasGroup, CanvasNode, ChatMessage, Db, GenTask};
 use ranmiki_canvas_lib::preset;
 use std::collections::HashMap;
@@ -3333,5 +3334,327 @@ fn seedance_downloaded_bytes_must_look_like_video() {
         b"<html><body>403 Forbidden</body></html>"
     ));
     assert!(ranmiki_canvas_lib::seedance::looks_like_video(&sample_mp4()));
+}
+
+fn write_board_media(database: &Db, board_id: &str, node_id: &str, png: &[u8], webp: &[u8]) {
+    let orig = database
+        .data_dir
+        .join("media")
+        .join(board_id)
+        .join(format!("{node_id}.png"));
+    let thumb = database
+        .data_dir
+        .join("media")
+        .join(board_id)
+        .join("thumb")
+        .join(format!("{node_id}.webp"));
+    fs::create_dir_all(orig.parent().unwrap()).unwrap();
+    fs::create_dir_all(thumb.parent().unwrap()).unwrap();
+    fs::write(orig, png).unwrap();
+    fs::write(thumb, webp).unwrap();
+}
+
+fn count_table(database: &Db, table: &str) -> i64 {
+    let conn = database.lock();
+    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+fn media_file_count(dir: &Path) -> usize {
+    fn walk(path: &Path, n: &mut usize) {
+        let Ok(entries) = fs::read_dir(path) else { return };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                walk(&p, n);
+            } else if p.is_file() {
+                *n += 1;
+            }
+        }
+    }
+    let mut n = 0;
+    walk(&dir.join("media"), &mut n);
+    n
+}
+
+fn seed_linked_board(database: &Db, board_id: &str, title: &str) {
+    let conn = database.lock();
+    db::create_board(&conn, board_id, title, 1000).unwrap();
+    let mut n1 = sample_node(board_id, "n1", "基准图");
+    n1.group_id = Some("g1".into());
+    n1.ref_node_ids = vec!["n2".into()];
+    n1.stack_id = Some("stack-a".into());
+    let mut n2 = sample_node(board_id, "n2", "参考图");
+    n2.group_id = Some("g1".into());
+    n2.image_blob_key = Some(format!("{board_id}/n2.png"));
+    n2.thumb_blob_key = Some(format!("{board_id}/thumb/n2.webp"));
+    db::upsert_node(&conn, &n1).unwrap();
+    db::upsert_node(&conn, &n2).unwrap();
+    db::upsert_edge(
+        &conn,
+        &CanvasEdge {
+            id: "e1".into(),
+            board_id: board_id.into(),
+            from_id: "n1".into(),
+            to_id: "n2".into(),
+            label: "参考".into(),
+        },
+    )
+    .unwrap();
+    db::upsert_group(
+        &conn,
+        &CanvasGroup {
+            id: "g1".into(),
+            board_id: board_id.into(),
+            title: "设定组".into(),
+            color: "#9b8cf2".into(),
+            x: 0.0,
+            y: 0.0,
+            w: 400.0,
+            h: 300.0,
+            items: vec!["n1".into(), "n2".into()],
+        },
+    )
+    .unwrap();
+    drop(conn);
+    write_board_media(database, board_id, "n1", b"PNG-N1-ORIGINAL", b"WEBP-N1-THUMB");
+    write_board_media(database, board_id, "n2", b"PNG-N2-ORIGINAL", b"WEBP-N2-THUMB");
+}
+
+/// P026：复制画布要重映射全部内部 id，媒体独立拷贝；删原板不影响副本。
+#[test]
+fn duplicate_board_remaps_ids_and_isolates_media() {
+    let dir = tmp_dir("p026-dup");
+    let database = Db::open(&dir).unwrap();
+    seed_linked_board(&database, "board-src", "星空原稿");
+
+    let copied = board_io::duplicate_board(&database, "board-src", None, 2000).unwrap();
+    assert_ne!(copied.id, "board-src");
+    assert_eq!(copied.title, "星空原稿 副本");
+
+    let (src, dst) = {
+        let conn = database.lock();
+        (
+            db::get_board_data(&conn, "board-src").unwrap(),
+            db::get_board_data(&conn, &copied.id).unwrap(),
+        )
+    };
+    assert_eq!(dst.nodes.len(), src.nodes.len());
+    assert_eq!(dst.edges.len(), src.edges.len());
+    assert_eq!(dst.groups.len(), src.groups.len());
+
+    let src_node_ids: std::collections::HashSet<_> = src.nodes.iter().map(|n| n.id.clone()).collect();
+    let src_edge_ids: std::collections::HashSet<_> = src.edges.iter().map(|e| e.id.clone()).collect();
+    let src_group_ids: std::collections::HashSet<_> =
+        src.groups.iter().map(|g| g.id.clone()).collect();
+    for node in &dst.nodes {
+        assert!(!src_node_ids.contains(&node.id), "节点 id 必须重映射");
+        assert_eq!(node.board_id, copied.id);
+        let image = node.image_blob_key.as_deref().unwrap();
+        let thumb = node.thumb_blob_key.as_deref().unwrap();
+        assert!(image.starts_with(&format!("{}/", copied.id)));
+        assert!(thumb.starts_with(&format!("{}/thumb/", copied.id)));
+        assert_ne!(image, format!("board-src/{}.png", node.id));
+        let image_bytes = fs::read(dir.join("media").join(image)).unwrap();
+        let thumb_bytes = fs::read(dir.join("media").join(thumb)).unwrap();
+        if node.title == "基准图" {
+            assert_eq!(image_bytes, b"PNG-N1-ORIGINAL");
+            assert_eq!(thumb_bytes, b"WEBP-N1-THUMB");
+        } else {
+            assert_eq!(image_bytes, b"PNG-N2-ORIGINAL");
+            assert_eq!(thumb_bytes, b"WEBP-N2-THUMB");
+        }
+        if let Some(gid) = &node.group_id {
+            assert!(!src_group_ids.contains(gid));
+            assert_eq!(gid, &dst.groups[0].id);
+        }
+        for rid in &node.ref_node_ids {
+            assert!(!src_node_ids.contains(rid));
+        }
+    }
+    for edge in &dst.edges {
+        assert!(!src_edge_ids.contains(&edge.id));
+        assert_eq!(edge.board_id, copied.id);
+        assert!(dst.nodes.iter().any(|n| n.id == edge.from_id));
+        assert!(dst.nodes.iter().any(|n| n.id == edge.to_id));
+        assert_eq!(edge.label, "参考");
+    }
+    assert!(!src_group_ids.contains(&dst.groups[0].id));
+    assert_eq!(dst.groups[0].items.len(), 2);
+    for item in &dst.groups[0].items {
+        assert!(dst.nodes.iter().any(|n| n.id == *item));
+    }
+
+    ranmiki_canvas_lib::remove_board(&database, "board-src").unwrap();
+    {
+        let conn = database.lock();
+        assert!(db::get_board_data(&conn, "board-src").is_err());
+        let still = db::get_board_data(&conn, &copied.id).unwrap();
+        assert_eq!(still.nodes.len(), 2);
+        assert_eq!(still.edges.len(), 1);
+        assert_eq!(still.groups.len(), 1);
+    }
+    assert!(!dir.join("media").join("board-src").exists());
+    for node in &dst.nodes {
+        let image = node.image_blob_key.as_deref().unwrap();
+        let thumb = node.thumb_blob_key.as_deref().unwrap();
+        assert!(dir.join("media").join(image).is_file());
+        assert!(dir.join("media").join(thumb).is_file());
+    }
+}
+
+/// 复制时媒体缺失必须整单回滚，不留新板行或孤儿目录。
+#[test]
+fn duplicate_board_rolls_back_when_media_missing() {
+    let dir = tmp_dir("p026-dup-miss");
+    let database = Db::open(&dir).unwrap();
+    {
+        let conn = database.lock();
+        db::create_board(&conn, "board-miss", "缺图", 1).unwrap();
+        db::upsert_node(&conn, &sample_node("board-miss", "n1", "缺图节点")).unwrap();
+    }
+    let boards_before = count_table(&database, "boards");
+    let nodes_before = count_table(&database, "nodes");
+    let err = board_io::duplicate_board(&database, "board-miss", None, 2).unwrap_err();
+    assert!(err.contains("缺失"), "{err}");
+    assert_eq!(count_table(&database, "boards"), boards_before);
+    assert_eq!(count_table(&database, "nodes"), nodes_before);
+    if dir.join("media").exists() {
+        let media_dirs: Vec<_> = fs::read_dir(dir.join("media"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            media_dirs
+                .iter()
+                .all(|name| name == "board-miss" || name.starts_with('_')),
+            "失败后不应留下新板媒体目录: {media_dirs:?}"
+        );
+    }
+}
+
+/// P026：导出再导入必须得到新板，媒体字节一致，归档不含密钥或 settings.json。
+#[test]
+fn export_import_board_round_trip_creates_new_board() {
+    let dir = tmp_dir("p026-round");
+    let database = Db::open(&dir).unwrap();
+    seed_linked_board(&database, "board-src", "可导出板");
+    fs::write(dir.join("settings.json"), br#"{"defaultChannel":"comfy"}"#).unwrap();
+    fs::write(dir.join("deepseek.dpapi"), b"secret-bytes").unwrap();
+    {
+        let conn = database.lock();
+        db::create_board(&conn, "board-other", "另一张板", 3).unwrap();
+        db::upsert_node(&conn, &sample_node("board-other", "ox", "别人的图")).unwrap();
+    }
+    write_board_media(&database, "board-other", "ox", b"OTHER-PNG", b"OTHER-WEBP");
+
+    let archive = dir.join("out.ranmiki-board.zip");
+    let info = board_io::export_board(&database, "board-src", &archive, 4000).unwrap();
+    assert!(info.bytes > 0);
+    let names = board_io::list_archive_names(&archive).unwrap();
+    assert!(names.iter().any(|n| n == "manifest.json"));
+    assert!(names.iter().all(|n| n == "manifest.json" || n.starts_with("media/")));
+    assert!(!names.iter().any(|n| n.contains("settings.json")));
+    assert!(!names.iter().any(|n| n.to_ascii_lowercase().contains("dpapi")));
+    assert!(!names.iter().any(|n| n.contains("board-other")));
+    assert!(!names.iter().any(|n| n.contains("star-canvas.sqlite3")));
+
+    let imported = board_io::import_board(&database, &archive, 5000).unwrap();
+    assert_ne!(imported.id, "board-src");
+    assert_eq!(imported.title, "可导出板");
+
+    let (src, dst) = {
+        let conn = database.lock();
+        (
+            db::get_board_data(&conn, "board-src").unwrap(),
+            db::get_board_data(&conn, &imported.id).unwrap(),
+        )
+    };
+    assert_eq!(src.nodes.len(), 2, "导入不得覆盖原板");
+    assert_eq!(dst.nodes.len(), 2);
+    assert_eq!(dst.edges.len(), 1);
+    assert_eq!(dst.groups.len(), 1);
+    assert_eq!(dst.edges[0].label, "参考");
+    assert_eq!(dst.groups[0].title, "设定组");
+    for node in &dst.nodes {
+        assert_ne!(node.id, "n1");
+        assert_ne!(node.id, "n2");
+        let image = node.image_blob_key.as_deref().unwrap();
+        let thumb = node.thumb_blob_key.as_deref().unwrap();
+        assert!(image.starts_with(&format!("{}/", imported.id)));
+        let image_bytes = fs::read(dir.join("media").join(image)).unwrap();
+        let thumb_bytes = fs::read(dir.join("media").join(thumb)).unwrap();
+        if node.title == "基准图" {
+            assert_eq!(image_bytes, b"PNG-N1-ORIGINAL");
+            assert_eq!(thumb_bytes, b"WEBP-N1-THUMB");
+        } else {
+            assert_eq!(image_bytes, b"PNG-N2-ORIGINAL");
+            assert_eq!(thumb_bytes, b"WEBP-N2-THUMB");
+        }
+    }
+
+    let imported_again = board_io::import_board(&database, &archive, 6000).unwrap();
+    assert_ne!(imported_again.id, imported.id);
+    assert_ne!(imported_again.id, "board-src");
+    assert_eq!(count_table(&database, "boards"), 4);
+}
+
+fn assert_import_rejected_clean(database: &Db, dir: &Path, archive: &Path) {
+    let boards = count_table(database, "boards");
+    let nodes = count_table(database, "nodes");
+    let media_before = media_file_count(dir);
+    let err = board_io::import_board(database, archive, 9).unwrap_err();
+    assert!(!err.is_empty());
+    assert_eq!(count_table(database, "boards"), boards);
+    assert_eq!(count_table(database, "nodes"), nodes);
+    assert_eq!(media_file_count(dir), media_before);
+}
+
+/// 非法归档必须干净失败：坏 zip、坏 JSON / 不支持版本、路径穿越。
+#[test]
+fn import_board_rejects_invalid_archives_without_residue() {
+    let dir = tmp_dir("p026-bad");
+    let database = Db::open(&dir).unwrap();
+    {
+        let conn = database.lock();
+        db::create_board(&conn, "keep", "保留板", 1).unwrap();
+    }
+
+    let corrupt = dir.join("corrupt.zip");
+    fs::write(&corrupt, b"this is not a zip file").unwrap();
+    assert_import_rejected_clean(&database, &dir, &corrupt);
+
+    let bad_json = dir.join("bad-json.zip");
+    write_zip(
+        &bad_json,
+        &[("manifest.json".into(), b"{not-json".to_vec())],
+    );
+    assert_import_rejected_clean(&database, &dir, &bad_json);
+
+    let bad_ver = dir.join("bad-ver.zip");
+    write_zip(
+        &bad_ver,
+        &[(
+            "manifest.json".into(),
+            br#"{"formatVersion":99,"exportedAt":1,"board":{"id":"x","title":"x","createdAt":1,"updatedAt":1,"archived":false},"nodes":[],"edges":[],"groups":[],"media":[]}"#.to_vec(),
+        )],
+    );
+    assert_import_rejected_clean(&database, &dir, &bad_ver);
+
+    let traversal = dir.join("slip.zip");
+    write_zip(
+        &traversal,
+        &[
+            ("../escape.txt".into(), b"pwned".to_vec()),
+            (
+                "manifest.json".into(),
+                br#"{"formatVersion":1,"exportedAt":1,"board":{"id":"x","title":"x","createdAt":1,"updatedAt":1,"archived":false},"nodes":[],"edges":[],"groups":[],"media":[]}"#.to_vec(),
+            ),
+        ],
+    );
+    assert_import_rejected_clean(&database, &dir, &traversal);
+    assert!(!dir.join("..").join("escape.txt").exists());
+    assert!(!dir.join("escape.txt").exists());
 }
 

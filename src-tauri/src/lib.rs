@@ -7,6 +7,7 @@
 // 红线：Rust 侧永远不向外暴露 API Key；生成请求由 Rust 发（P007）。
 pub mod assets;
 pub mod backup;
+pub mod board_io;
 pub mod chat;
 pub mod comfy;
 pub mod db;
@@ -89,6 +90,32 @@ pub fn remove_board(database: &Db, id: &str) -> Result<(), String> {
 #[tauri::command]
 fn delete_board(state: State<AppState>, id: String) -> Result<(), String> {
     remove_board(&state.db, &id)
+}
+
+/// P026：复制一块画布。新媒体落到 media/<新板id>/，与原板互不影响。
+#[tauri::command]
+fn duplicate_board(
+    state: State<AppState>,
+    board_id: String,
+    title: Option<String>,
+) -> Result<Board, String> {
+    board_io::duplicate_board(&state.db, &board_id, title.as_deref(), now_ms())
+}
+
+/// P026：把单板导出成自包含 zip。dest 由前端系统保存框给出。
+#[tauri::command]
+fn export_board(
+    state: State<AppState>,
+    board_id: String,
+    dest: String,
+) -> Result<board_io::BoardArchiveInfo, String> {
+    board_io::export_board(&state.db, &board_id, &PathBuf::from(dest), now_ms())
+}
+
+/// P026：从单板归档导入。永远新建画布，不覆盖已有板。
+#[tauri::command]
+fn import_board(state: State<AppState>, src: String) -> Result<Board, String> {
+    board_io::import_board(&state.db, &PathBuf::from(src), now_ms())
 }
 
 #[tauri::command]
@@ -1576,6 +1603,9 @@ pub fn run() {
             create_board,
             rename_board,
             delete_board,
+            duplicate_board,
+            export_board,
+            import_board,
             get_board_data,
             upsert_node,
             delete_nodes,

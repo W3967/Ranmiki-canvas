@@ -439,6 +439,15 @@ export function createMockApi(): StarCanvasApi {
     async deleteBoard() {
       return { ok: true as const };
     },
+    async duplicateBoard() {
+      throw new Error("这个环境没有多画布复制（需要桌面端）");
+    },
+    async exportBoard() {
+      throw new Error("这个环境没有画布导出（需要桌面端）");
+    },
+    async importBoard() {
+      throw new Error("这个环境没有画布导入（需要桌面端）");
+    },
     async pickPresetZip() {
       return null;
     },

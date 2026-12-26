@@ -6,7 +6,7 @@
 //
 // 顶部栏（header）在 P012a 被删掉，元素按技术卡 3.3 的搬迁表搬到这里：
 // 画布名 / 统计 / 画布列表 / 新建 / 对话 / 整理画布 / 撤销重做 / 设置。
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type { BoardMeta, Template } from "./api";
 import { AssetLibrary } from "./AssetLibrary";
 import { TemplateLibrary } from "./TemplateLibrary";
@@ -32,6 +32,9 @@ export interface SidebarProps {
   onCreateBoard: () => void;
   onRenameBoard: (board: BoardMeta) => void;
   onDeleteBoard: (board: BoardMeta) => void;
+  onDuplicateBoard: (board: BoardMeta) => void;
+  onExportBoard: (board: BoardMeta) => void;
+  onImportBoard: () => void;
   canUndo: boolean;
   canRedo: boolean;
   onUndo: () => void;
@@ -69,6 +72,9 @@ export function Sidebar({
   onCreateBoard,
   onRenameBoard,
   onDeleteBoard,
+  onDuplicateBoard,
+  onExportBoard,
+  onImportBoard,
   canUndo,
   canRedo,
   onUndo,
@@ -84,6 +90,12 @@ export function Sidebar({
   // P012b：侧边栏有两个视图 —— 画布视图和资产库视图。
   // P016B P1-8：多了模板视图。
   const [view, setView] = useState<"board" | "assets" | "templates">("board");
+  const [boardQuery, setBoardQuery] = useState("");
+  const filteredBoards = useMemo(() => {
+    const q = boardQuery.trim().toLowerCase();
+    if (!q) return boards;
+    return boards.filter((item) => item.title.toLowerCase().includes(q));
+  }, [boards, boardQuery]);
   const statsText = stats.boardReady
     ? `${stats.nodes} 节点 · ${stats.edges} 连线${
         stats.groups > 0 ? ` · ${stats.groups} 分组` : ""
@@ -145,19 +157,60 @@ export function Sidebar({
         {/* 画布列表：原顶部栏的「画布列表」下拉搬成常驻列表 */}
         <div className="mt-1 flex h-6 items-center justify-between pl-[9px] pr-0.5">
           <span className="text-[11px] font-medium tracking-wide text-[var(--dim)]">画布</span>
-          <button
-            type="button"
-            aria-label="新建画布"
-            title="新建画布（可摆上 S1–S12 设定集）"
-            className={iconButton}
-            onClick={onCreateBoard}
-          >
-            <Icon name="plus" size={15} />
-          </button>
+          <div className="flex items-center">
+            <button
+              type="button"
+              aria-label="导入画布"
+              title="从单板归档导入（永远新建，不覆盖已有画布）"
+              className={iconButton}
+              onClick={onImportBoard}
+            >
+              <Icon name="upload" size={15} />
+            </button>
+            <button
+              type="button"
+              aria-label="新建画布"
+              title="新建画布（可摆上 S1–S12 设定集）"
+              className={iconButton}
+              onClick={onCreateBoard}
+            >
+              <Icon name="plus" size={15} />
+            </button>
+          </div>
+        </div>
+        <div className="relative px-0.5">
+          <span className="pointer-events-none absolute left-[13px] top-1/2 -translate-y-1/2 text-[var(--dim)]">
+            <Icon name="search" size={13} />
+          </span>
+          <input
+            value={boardQuery}
+            onChange={(event) => setBoardQuery(event.target.value)}
+            placeholder="搜索画布"
+            aria-label="搜索画布"
+            className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--bg-deep)] pl-[26px] pr-7 text-[12px] text-[var(--text)] outline-none placeholder:text-[var(--dim)] focus:border-[var(--accent)]"
+            style={{ minHeight: 0 }}
+          />
+          {boardQuery.length > 0 && (
+            <button
+              type="button"
+              aria-label="清除搜索"
+              title="清除搜索"
+              className="absolute right-1.5 top-1/2 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md text-[var(--dim)] hover:bg-white/10 hover:text-[var(--text)]"
+              style={{ minHeight: 0 }}
+              onClick={() => setBoardQuery("")}
+            >
+              <Icon name="x" size={12} />
+            </button>
+          )}
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="flex flex-col gap-1">
-            {boards.map((item) => {
+            {filteredBoards.length === 0 ? (
+              <p className="px-2 py-3 text-center text-[11px] text-[var(--dim)]">
+                {boardQuery.trim() ? "没有匹配的画布" : "还没有画布"}
+              </p>
+            ) : (
+              filteredBoards.map((item) => {
               const current = item.id === activeBoardId;
               const onlyOne = boards.length <= 1;
               return (
@@ -179,6 +232,26 @@ export function Sidebar({
                   >
                     <Icon name="folder" size={14} />
                     <span className="truncate">{item.title}</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`复制「${item.title}」`}
+                    title="复制这张画布"
+                    className="hidden h-7 w-6 items-center justify-center rounded-md text-[var(--dim)] hover:bg-white/10 hover:text-[var(--text)] group-hover:inline-flex group-focus-within:inline-flex"
+                    style={{ minHeight: 0 }}
+                    onClick={() => onDuplicateBoard(item)}
+                  >
+                    <Icon name="copy" size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`导出「${item.title}」`}
+                    title="导出这张画布"
+                    className="hidden h-7 w-6 items-center justify-center rounded-md text-[var(--dim)] hover:bg-white/10 hover:text-[var(--text)] group-hover:inline-flex group-focus-within:inline-flex"
+                    style={{ minHeight: 0 }}
+                    onClick={() => onExportBoard(item)}
+                  >
+                    <Icon name="download" size={13} />
                   </button>
                   {/* 改名 / 删除：原顶部栏每个列表项右侧那两个小按钮 */}
                   <button
@@ -204,7 +277,8 @@ export function Sidebar({
                   </button>
                 </div>
               );
-            })}
+            })
+            )}
           </div>
         </div>
 
